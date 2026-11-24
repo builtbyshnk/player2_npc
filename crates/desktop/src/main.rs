@@ -20,7 +20,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-const MOD_URL: &str = "https://github.com/builtbyshnk/horizon-companion/releases/tag/v0.1.0";
+const MOD_URL: &str = "https://github.com/builtbyshnk/horizon-companion";
 const HORIZON_BUILD: &str = "nightly-2026-11-22-f1bb66f";
 
 fn main() {

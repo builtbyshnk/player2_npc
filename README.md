@@ -7,7 +7,7 @@ A personal AI companion for dedicated Horizon servers. Each player can summon th
 ## Set up as a player
 
 1. Install [Horizon Launcher](https://playhorizon.dev/) and a Horizon instance on `nightly-2026-11-22-f1bb66f`. Get the address of a dedicated Horizon server whose operator has installed the matching mod.
-2. Open **Horizon Companion**. In **Horizon Launcher**, find your instance and copy the mod link. In the launcher, select that instance, use **Install from GitHub** in Mods, review the native-code dialog, and build the mod. Then launch the instance.
+2. Open **Horizon Companion** and use **Find instances** to check your Horizon version. In Horizon Launcher, select that instance and use **Add from GitHub** in Mods with `https://github.com/builtbyshnk/horizon-companion`. Review the native-code dialog, build the mod, and launch the instance. The launcher uses the latest release when one exists and the default branch during development. Building requires the pinned SDK.
 3. Pick **Groq** and enter your own API key, or start [Ollama](https://ollama.com/) locally and run `ollama pull qwen3:4b`. Click **Save and test** and keep the app open while playing.
 4. In game, use `/companion summon`, then `/companion say follow me`. To enable voice, select your microphone, turn on **Push-to-talk**, and save again. Hold the key during gameplay and release after your command. Groq voice can also be used with Ollama text.
 
