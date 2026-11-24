@@ -1,0 +1,85 @@
+name: Package release
+
+on:
+  push:
+    tags: ['v0.1.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libdbus-1-dev libfontconfig1-dev libvulkan-dev libwayland-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev patchelf
+      - run: rustup toolchain install 1.99.1 --profile minimal
+      - run: cargo +1.99.1 build --locked --release -p horizon-companion
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -Path dist -ItemType Directory -Force
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          if (-not (Test-Path -LiteralPath $nsis)) { choco install nsis --yes }
+          & $nsis packaging/windows.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p dist AppDir/usr/share/doc/horizon-companion
+          cp LICENSE AppDir/usr/share/doc/horizon-companion/
+          curl --fail --silent --show-error --location https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage -o linuxdeploy.AppImage
+          chmod +x linuxdeploy.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 OUTPUT=HorizonCompanion-linux-x86_64.AppImage ./linuxdeploy.AppImage \
+            --appdir AppDir --executable target/release/horizon-companion \
+            --desktop-file packaging/horizon-companion.desktop --icon-file packaging/horizon-companion.svg --output appimage
+          mv HorizonCompanion-linux-x86_64.AppImage dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ runner.os }}
+          path: dist/*
+          if-no-files-found: error
+
+  native-mod:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install 1.99.1 --profile minimal
+      - run: cargo +1.99.1 install --locked --git https://github.com/horizon-rust/horizon --rev f1bb66f353cf67f2aa4665293fc75c8d91186fc7 cargo-horizon-mod
+      - working-directory: mod
+        run: |
+          cargo +1.99.1 horizon-mod check
+          cargo +1.99.1 horizon-mod build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-mod
+          path: |
+            mod/target/horizon-mod/*.hmod
+            mod/target/horizon-mod/*.hnmod
+          if-no-files-found: error
+
+  draft-release:
+    if: github.ref_type == 'tag'
+    needs: [desktop, native-mod]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: dist
+      - working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum -- * > SHA256SUMS
+          gh release create "$RELEASE_TAG" --verify-tag --draft --generate-notes --title "Horizon Companion $RELEASE_TAG" -- ./*

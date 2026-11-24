@@ -1,0 +1,182 @@
+use companion_protocol::{Intent, MAX_PROMPT, Prompt, valid_text};
+use reqwest::blocking::{Client, RequestBuilder, Response, multipart};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::io::Read;
+use std::time::Duration;
+
+const GROQ: &str = "https://api.groq.com/openai/v1";
+const OLLAMA: &str = "http://127.0.0.1:11434";
+const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
+const SYSTEM: &str = "You are the player's friendly game companion. Reply with exactly one JSON object. \
+The only permitted shapes are {\"action\":\"chat\",\"text\":\"short reply\"}, {\"action\":\"follow\"}, \
+{\"action\":\"stay\"}, {\"action\":\"stop\"}, {\"action\":\"attack\",\"mob\":\"minecraft:zombie\"}, \
+and {\"action\":\"transfer\",\"item\":\"minecraft:diamond_sword\",\"count\":10}. \
+For attack without a specified species use an empty mob string. Transfer means giving an existing item to the owner. \
+The engine will report results. Do not say an action succeeded. For questions, ambiguity, and unsupported actions use chat. \
+Use lowercase full resource ids, short single-line text, and no extra fields.";
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    #[default]
+    Groq,
+    Ollama,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Settings {
+    pub backend: Backend,
+    pub groq_model: String,
+    pub ollama_model: String,
+    pub voice: bool,
+    pub speak: bool,
+    pub microphone: Option<String>,
+    pub key: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            backend: Backend::Groq,
+            groq_model: "openai/gpt-oss-20b".into(),
+            ollama_model: "qwen3:4b".into(),
+            voice: false,
+            speak: false,
+            microphone: None,
+            key: "key.keyboard.v".into(),
+        }
+    }
+}
+
+pub fn credential() -> Result<keyring::Entry, keyring::Error> {
+    keyring::Entry::new("horizon-companion", "groq-api-key")
+}
+
+pub struct Provider {
+    http: Client,
+}
+
+impl Provider {
+    pub fn new() -> Result<Self, String> {
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(18))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .map_err(|_| "Could not initialize the provider connection".to_string())?;
+        Ok(Self { http })
+    }
+
+    pub fn decide(&self, settings: &Settings, prompt: &Prompt) -> Result<Intent, String> {
+        if !valid_text(&prompt.text, MAX_PROMPT) {
+            return Err("The message is empty or too long".into());
+        }
+        let input = json!({"message": prompt.text, "aimed_mob": prompt.aimed_mob, "nearby_mobs": prompt.nearby_mobs});
+        let messages = json!([
+            {"role":"system","content": SYSTEM},
+            {"role":"user","content": input.to_string()}
+        ]);
+        let (request, pointer) = match settings.backend {
+            Backend::Groq => (
+                self.groq("chat/completions")?.json(&json!({
+                    "model": settings.groq_model, "messages": messages, "stream": false,
+                    "response_format": {"type":"json_object"}, "max_completion_tokens": 350,
+                    "reasoning_effort":"low"
+                })),
+                "/choices/0/message/content",
+            ),
+            Backend::Ollama => (
+                self.http.post(format!("{OLLAMA}/api/chat")).json(&json!({
+                    "model": settings.ollama_model, "messages": messages, "stream": false,
+                    "format": "json", "think": false, "options": {"num_predict": 350}
+                })),
+                "/message/content",
+            ),
+        };
+        let body = read_json(send(request)?)?;
+        let value = body
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .ok_or("The model returned an empty reply")?;
+        let intent: Intent =
+            serde_json::from_str(value).map_err(|_| "The model returned an unsupported reply")?;
+        if !intent.validate() {
+            return Err("The model returned an invalid action".into());
+        }
+        Ok(intent)
+    }
+
+    pub fn transcribe(&self, wav: Vec<u8>) -> Result<String, String> {
+        let audio = multipart::Part::bytes(wav)
+            .file_name("command.wav")
+            .mime_str("audio/wav")
+            .map_err(|_| "Could not prepare recording")?;
+        let form = multipart::Form::new()
+            .part("file", audio)
+            .text("model", "whisper-large-v3-turbo");
+        let payload = read_json(send(self.groq("audio/transcriptions")?.multipart(form))?)?;
+        let text = payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !valid_text(&text, MAX_PROMPT) {
+            return Err("No usable command was heard".into());
+        }
+        Ok(text)
+    }
+
+    pub fn speak(&self, text: &str) -> Result<Vec<u8>, String> {
+        let response = send(self.groq("audio/speech")?.json(&json!({
+            "model": "canopylabs/orpheus-v1-english", "voice":"troy", "input":text,
+            "response_format":"wav"
+        })))?;
+        read_bytes(response)
+    }
+
+    fn groq(&self, route: &str) -> Result<RequestBuilder, String> {
+        let key = credential()
+            .and_then(|entry| entry.get_password())
+            .map_err(|_| "Set a Groq API key in the app first".to_string())?;
+        Ok(self.http.post(format!("{GROQ}/{route}")).bearer_auth(key))
+    }
+}
+
+fn send(request: RequestBuilder) -> Result<Response, String> {
+    let response = request.send().map_err(|error| {
+        if error.is_timeout() {
+            "The provider timed out"
+        } else {
+            "Could not reach the provider"
+        }
+    })?;
+    match response.status().as_u16() {
+        200..=299 => Ok(response),
+        401 | 403 => Err("The provider denied access. Check your API key and model access".into()),
+        404 => Err("The selected model is unavailable. Check the model name and install it in Ollama if needed".into()),
+        429 => Err("The provider rate limit was reached".into()),
+        status => Err(format!("The provider returned HTTP {status}")),
+    }
+}
+
+fn read_bytes(response: Response) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    response
+        .take(MAX_RESPONSE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Could not read provider response")?;
+    if bytes.len() as u64 > MAX_RESPONSE {
+        return Err("The provider response is too large".into());
+    }
+    Ok(bytes)
+}
+
+fn read_json(response: Response) -> Result<Value, String> {
+    serde_json::from_slice(&read_bytes(response)?)
+        .map_err(|_| "The provider returned invalid data".into())
+}

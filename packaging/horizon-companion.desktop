@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Horizon Companion
+Exec=horizon-companion
+Icon=horizon-companion
+Categories=Game;
+Terminal=false

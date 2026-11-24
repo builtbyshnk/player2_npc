@@ -1,0 +1,35 @@
+# Host Horizon Companion
+
+Use a dedicated Horizon server on the exact Nightly shown in the release notes. Use Minecraft account checks (`online_mode = true`) so a player’s saved companion and items belong to their authenticated UUID. Start on a copy of the world and keep the previous engine available for rollback.
+
+1. Use Horizon Launcher to install and prepare the pinned build on the same OS and architecture as the server. The first supported target is `nightly-2026-11-22-f1bb66f`.
+2. Extract the native mod package into a fresh directory containing `horizon-mod.toml`, `Cargo.toml`, and `src/`. Review the native source and build the export. Keep any existing native mods together in the build input directory if the server already needs them.
+
+   ```sh
+   horizon-launcher native-build /path/to/extracted-mod --server-output /path/to/companion-engine --version nightly-2026-11-22-f1bb66f --trust-native-code
+   ```
+
+3. Back up your server and record its current `engine.path`. Set the new path to the engine binary printed by the export. Use an absolute path and the `.exe` suffix on Windows when present.
+
+   ```sh
+   horizon-server --dir /path/to/server backup
+   horizon-server --dir /path/to/server config set engine.path=/path/to/companion-engine/horizon-engine
+   horizon-server --dir /path/to/server restart
+   ```
+
+4. Give players the matching release link and ask them to install the mod in a compatible Horizon instance. Operators can use `/companion assign <player>` and `/companion disable <player>` for online players. Assign also re-enables a disabled companion and retains its items.
+
+To roll back, stop the server and restore its previous engine configuration. Restore the pre-install world backup if the previous engine cannot open the world with the mod’s registry data. The [Horizon hosting reference](https://github.com/horizon-rust/horizon/blob/main/docs/hosting.md#native-server-export) documents how native engine paths interact with server updates.
+
+## Verify a release
+
+Use an isolated dedicated world and two distinct online-mode accounts with matching mod packages. Check the same build on a supported Windows and Linux client before tagging it.
+
+- Both players can summon, see, and command their own humanoid companion. A player cannot use the other companion’s inventory or send it orders. Verify assign and disable as an operator and verify that a regular player cannot use either command.
+- Try follow through doorways and around terrain, stay, and immediate stop. With multiple nearby zombies, a request without a clear target must ask for clarification. Aim at one and verify that the companion reaches and attacks it. Verify that requests to attack players or passive animals never change their health.
+- Deposit named or enchanted swords in one companion. Request ten with fewer in stock and again with a full player inventory. Check totals and item components after deposits, withdrawals, disconnection, dimension changes, companion death, and restarting the server.
+- Test a delayed provider response during `/companion stop`, disconnection, and dismissal. Confirm that old replies never start a new action. Test Groq and Ollama text with real credentials and a local model respectively.
+- Verify voice capture and owner-only replies. Check push-to-talk release, focus loss, mute, missing devices, and a modded client connected to a server without this mod. Confirm that microphone audio goes directly from the desktop app to Groq when voice is enabled.
+- Smoke-test the Windows installer and Linux AppImage on clean user profiles. Confirm native trust and instance selection occur in Horizon Launcher.
+
+The GitHub tag workflow builds and drafts the release only after the SDK package job and both platform jobs succeed. Publish the draft after these gameplay checks pass.
