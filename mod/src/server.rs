@@ -50,7 +50,7 @@ pub fn dedicated() -> bool {
 struct State {
     players: HashMap<u128, Session>,
     next_request: u64,
-    removal: Vec<(LevelRef, EntityRef)>,
+    removal: Vec<(u128, Body)>,
 }
 
 #[derive(Default)]
@@ -68,6 +68,7 @@ struct Body {
     level: LevelRef,
     order: Order,
     menu: Option<i32>,
+    open_inventory: bool,
     repath: u8,
     configured: bool,
 }
@@ -187,7 +188,6 @@ pub fn command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>) ->
                 .is_ok()
             {
                 if !enabled {
-                    close_menu(host, *owner);
                     dismiss(owner.uuid());
                 }
                 tell(
@@ -209,7 +209,6 @@ pub fn command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>) ->
     let outcome = match sub.as_str() {
         "summon" => summon(host, player),
         "dismiss" => {
-            close_menu(host, player);
             dismiss(player.uuid());
             Ok("Companion put away.")
         }
@@ -217,7 +216,15 @@ pub fn command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>) ->
             stop_order(host, player);
             Ok("Companion stopped.")
         }
-        "inventory" => open_menu(host, player),
+        "inventory" => {
+            if body(player.uuid()).is_some() {
+                // Backed menus need the live guest, which the command's actor swap displaces.
+                change_body(player.uuid(), |body| body.open_inventory = true);
+                Ok("")
+            } else {
+                Err("Summon your companion first.")
+            }
+        }
         "say" => {
             if let Some(CommandArgumentValue::String(text)) = event.command.argument("message") {
                 if let Err(error) = begin(host, player, text.clone()) {
@@ -264,6 +271,7 @@ fn summon(host: &mut dyn ServerHost, player: PlayerRef) -> Result<&'static str, 
         level,
         order: Order::Stay,
         menu: None,
+        open_inventory: false,
         repath: 0,
         configured: false,
     });
@@ -304,7 +312,7 @@ pub fn dismiss(owner: u128) {
         session.pending = None;
         session.input = None;
         if let Some(body) = session.body.take() {
-            state.removal.push((body.level, body.entity));
+            state.removal.push((owner, body));
         }
     }
 }
@@ -344,41 +352,34 @@ fn outcome(host: &mut dyn ServerHost, player: PlayerRef, text: String) {
     send(host, player, &ServerMessage::Outcome { text });
 }
 
-fn open_menu(host: &mut dyn ServerHost, player: PlayerRef) -> Result<&'static str, &'static str> {
-    let current = body(player.uuid()).ok_or("Summon your companion first.")?;
-    if !near(host, player, current.entity, 8.0) {
+fn open_menu(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    entity: EntityRef,
+) -> Result<(), &'static str> {
+    if !near(host, player, entity, 8.0) {
         return Err("Move closer to your companion.");
     }
-    let storage = inventory(player.uuid());
-    let items = (0..SLOTS)
-        .map(|slot| {
-            let resource = storage.resource(host, slot)?;
-            resource.to_stack(storage.amount(host, slot))
-        })
-        .collect();
     let window = host
         .open_menu(
             player.uuid(),
             ROWS,
             Text::literal("Companion inventory"),
-            items,
+            Vec::new(),
             MenuReplace::CloseFirst,
         )
         .ok()
         .flatten()
         .ok_or("Could not open the inventory.")?;
     let places = (0..SLOTS)
-        .map(|slot| MenuSlotPlace::EntityItems {
-            entity: current.entity,
-            slot,
-        })
+        .map(|slot| MenuSlotPlace::EntityItems { entity, slot })
         .collect();
     if player.back_mod_menu_slots(host, window, places).is_err() {
         host.close_menu(player.uuid());
         return Err("Could not link the inventory to its saved storage.");
     }
     change_body(player.uuid(), |body| body.menu = Some(window));
-    Ok("")
+    Ok(())
 }
 
 fn close_menu(host: &mut dyn ServerHost, player: PlayerRef) {
@@ -704,9 +705,9 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
     let (cleanup, owners) = {
         let mut state = STATE.lock().unwrap();
         let mut cleanup = Vec::new();
-        state.removal.retain(|&(where_at, entity)| {
-            if where_at == level {
-                cleanup.push(entity);
+        state.removal.retain(|&(owner, body)| {
+            if body.level == level {
+                cleanup.push((owner, body));
                 false
             } else {
                 true
@@ -724,8 +725,13 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
             .collect();
         (cleanup, owners)
     };
-    for entity in cleanup {
-        entity.discard(host);
+    for (owner, body) in cleanup {
+        if let Some(window) = body.menu
+            && host.menu(owner, window).is_some()
+        {
+            host.close_menu(owner);
+        }
+        body.entity.discard(host);
     }
     for (owner, current) in owners {
         let Some(player) = host
@@ -739,7 +745,6 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
             .mob(current.entity)
             .filter(|mob| mob.living().alive(host) == Some(true))
         else {
-            close_menu(host, player);
             dismiss(owner);
             continue;
         };
@@ -748,6 +753,12 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
         }
         if current.menu.is_some() && !near(host, player, current.entity, 8.0) {
             close_menu(host, player);
+        }
+        if current.open_inventory {
+            change_body(owner, |body| body.open_inventory = false);
+            if let Err(error) = open_menu(host, player, current.entity) {
+                tell(host, player, error);
+            }
         }
         let (input, pending) = {
             let mut state = STATE.lock().unwrap();

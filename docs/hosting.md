@@ -33,3 +33,9 @@ Use an isolated dedicated world and two distinct online-mode accounts with match
 - Smoke-test the Windows installer and Linux AppImage on clean user profiles. Confirm native trust and instance selection occur in Horizon Launcher.
 
 The GitHub tag workflow builds and drafts the release only after the SDK package job and both platform jobs succeed. Publish the draft after these gameplay checks pass.
+
+## Current verification status
+
+The native mod compiles against the pinned Horizon source. A disposable Windows world using a source-built engine verified companion rendering and inventory deposits, restart recovery, and withdrawals. The test explicitly enabled the mod in an integrated world to exercise those paths. A dedicated-server export and a two-player test are still required.
+
+Horizon Launcher 0.2.37 could not export the pinned Nightly because the signed mod SDK download returned HTTP 404. Once the SDK is available, repeat the export and the checks above on the pinned build. Keep the release in development until they pass.
