@@ -181,7 +181,11 @@ impl Panel {
                 ResultEvent::Instances(Ok(instances)) => {
                     self.instance = instances.first().cloned();
                     self.instances = instances;
-                    self.status = if self.instances.is_empty() { "No Horizon instances were reported." } else { "Select the same instance in the Horizon launcher before installing the mod." }.into();
+                    self.status = if self.instances.is_empty() {
+                        "Select or pin the supported build in Horizon Launcher, then look for instances again."
+                    } else {
+                        "Select the same instance in the Horizon launcher before installing the mod."
+                    }.into();
                 }
                 ResultEvent::Instances(Err(error)) => self.status = error,
             }
@@ -302,9 +306,14 @@ impl Panel {
                     .map_err(|_| "Could not open Horizon Launcher.")?;
                 let instances: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)
                     .map_err(|_| "Could not read Horizon instances.")?;
+                let default_version = versions["selected"].as_str();
                 Ok(instances
                     .iter()
-                    .filter(|instance| instance["java"].is_null())
+                    .filter(|instance| {
+                        instance["java"].is_null()
+                            && instance["version"].as_str().or(default_version)
+                                == Some(HORIZON_BUILD)
+                    })
                     .filter_map(|instance| instance["name"].as_str().map(str::to_owned))
                     .collect())
             })();

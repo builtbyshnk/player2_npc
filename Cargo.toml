@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/protocol", "crates/desktop"]
-exclude = ["mod"]
+exclude = ["mod", "crates/xattr-compat"]
 resolver = "3"
 
 [workspace.package]
@@ -12,3 +12,7 @@ repository = "https://github.com/builtbyshnk/horizon-companion"
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[patch.crates-io]
+# GPUI 0.2.2's archive reader uses the older xattr API on Unix.
+xattr = { path = "crates/xattr-compat" }
