@@ -79,15 +79,26 @@ impl Provider {
             {"role":"system","content": SYSTEM},
             {"role":"user","content": input.to_string()}
         ]);
+        let strict_groq = settings.backend == Backend::Groq
+            && matches!(
+                settings.groq_model.as_str(),
+                "openai/gpt-oss-20b" | "openai/gpt-oss-120b"
+            );
         let (request, pointer) = match settings.backend {
-            Backend::Groq => (
-                self.groq("chat/completions")?.json(&json!({
+            Backend::Groq => {
+                let mut request = json!({
                     "model": settings.groq_model, "messages": messages, "stream": false,
-                    "response_format": {"type":"json_object"}, "max_completion_tokens": 350,
-                    "reasoning_effort":"low"
-                })),
-                "/choices/0/message/content",
-            ),
+                    "response_format": {"type":"json_object"}, "max_completion_tokens": 350
+                });
+                if strict_groq {
+                    request["response_format"] = groq_intent_schema();
+                    request["reasoning_effort"] = json!("low");
+                }
+                (
+                    self.groq("chat/completions")?.json(&request),
+                    "/choices/0/message/content",
+                )
+            }
             Backend::Ollama => (
                 self.http.post(format!("{OLLAMA}/api/chat")).json(&json!({
                     "model": settings.ollama_model, "messages": messages, "stream": false,
@@ -101,8 +112,17 @@ impl Provider {
             .pointer(pointer)
             .and_then(Value::as_str)
             .ok_or("The model returned an empty reply")?;
-        let intent: Intent =
-            serde_json::from_str(value).map_err(|_| "The model returned an unsupported reply")?;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct StructuredReply {
+            intent: Intent,
+        }
+        let intent: Intent = if strict_groq {
+            serde_json::from_str::<StructuredReply>(value).map(|reply| reply.intent)
+        } else {
+            serde_json::from_str(value)
+        }
+        .map_err(|_| "The model returned an unsupported reply")?;
         if !intent.validate() {
             return Err("The model returned an invalid action".into());
         }
@@ -147,6 +167,41 @@ impl Provider {
     }
 }
 
+fn groq_intent_schema() -> Value {
+    let variants = [
+        ("chat", json!({"text": {"type": "string"}})),
+        ("follow", json!({})),
+        ("stay", json!({})),
+        ("stop", json!({})),
+        ("attack", json!({"mob": {"type": "string"}})),
+        (
+            "transfer",
+            json!({"item": {"type": "string"}, "count": {"type": "integer"}}),
+        ),
+    ];
+    let variants: Vec<_> = variants
+        .into_iter()
+        .map(|(action, mut properties)| {
+            properties["action"] = json!({"type": "string", "enum": [action]});
+            let required: Vec<_> = properties.as_object().unwrap().keys().collect();
+            json!({
+                "type": "object", "properties": properties,
+                "required": required, "additionalProperties": false
+            })
+        })
+        .collect();
+    json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "companion_reply", "strict": true,
+            "schema": {
+                "type": "object", "properties": {"intent": {"anyOf": variants}},
+                "required": ["intent"], "additionalProperties": false
+            }
+        }
+    })
+}
+
 fn send(request: RequestBuilder) -> Result<Response, String> {
     let response = request.send().map_err(|error| {
         if error.is_timeout() {
@@ -157,6 +212,14 @@ fn send(request: RequestBuilder) -> Result<Response, String> {
     })?;
     match response.status().as_u16() {
         200..=299 => Ok(response),
+        400 => {
+            let body = read_json(response).unwrap_or_default();
+            if body.pointer("/error/code").and_then(Value::as_str) == Some("model_terms_required") {
+                Err("Accept the speech model terms in the Groq Console to enable spoken replies".into())
+            } else {
+                Err("The provider returned HTTP 400".into())
+            }
+        }
         401 | 403 => Err("The provider denied access. Check your API key and model access".into()),
         404 => Err("The selected model is unavailable. Check the model name and install it in Ollama if needed".into()),
         429 => Err("The provider rate limit was reached".into()),
