@@ -16,6 +16,7 @@ pub struct Client {
     held: bool,
     in_world: bool,
     supported_peer: bool,
+    world_epoch: u64,
 }
 
 struct Link {
@@ -28,12 +29,18 @@ impl Client {
         if matches!(message, ServerMessage::Welcome) {
             self.supported_peer = true;
         } else if self.in_world && self.supported_peer {
-            self.send(ToDesktop::Game(message));
+            self.send(ToDesktop::Game {
+                world: self.world_epoch,
+                message,
+            });
         }
     }
 
     pub fn leave(&mut self) {
-        self.send(ToDesktop::WorldLeft);
+        self.world_epoch = self.world_epoch.wrapping_add(1);
+        self.send(ToDesktop::WorldLeft {
+            world: self.world_epoch,
+        });
         self.held = false;
         self.in_world = false;
         self.supported_peer = false;
@@ -57,7 +64,9 @@ impl Client {
                     push_to_talk,
                 }) => {
                     if self.held {
-                        self.send(ToDesktop::VoiceCancel);
+                        self.send(ToDesktop::VoiceCancel {
+                            world: self.world_epoch,
+                        });
                         self.held = false;
                     }
                     self.ready = ready;
@@ -66,7 +75,14 @@ impl Client {
                         outgoing.push(ClientMessage::Ready { ready });
                     }
                 }
-                Some(ToGame::Game(message)) if world && self.in_world && self.supported_peer => {
+                Some(ToGame::Game {
+                    world: reply_world,
+                    message,
+                }) if world
+                    && self.in_world
+                    && self.supported_peer
+                    && reply_world == self.world_epoch =>
+                {
                     outgoing.push(message)
                 }
                 Some(ToGame::Status { text }) if world => {
@@ -91,7 +107,9 @@ impl Client {
         }
         self.in_world = world;
         if self.held && !self.can_record(host) {
-            self.send(ToDesktop::VoiceCancel);
+            self.send(ToDesktop::VoiceCancel {
+                world: self.world_epoch,
+            });
             self.held = false;
         }
         outgoing
@@ -104,14 +122,20 @@ impl Client {
         let can_record = self.can_record(host);
         match event.action {
             KeyAction::Press if can_record && !self.held => {
-                self.send(ToDesktop::VoiceStart);
+                self.send(ToDesktop::VoiceStart {
+                    world: self.world_epoch,
+                });
                 self.held = true;
             }
             KeyAction::Release if self.held => {
                 self.send(if can_record {
-                    ToDesktop::VoiceStop
+                    ToDesktop::VoiceStop {
+                        world: self.world_epoch,
+                    }
                 } else {
-                    ToDesktop::VoiceCancel
+                    ToDesktop::VoiceCancel {
+                        world: self.world_epoch,
+                    }
                 });
                 self.held = false;
             }
@@ -128,6 +152,11 @@ impl Client {
     }
 
     fn send(&self, message: ToDesktop) {
+        debug_assert!(
+            message
+                .world()
+                .is_none_or(|world| world == self.world_epoch)
+        );
         if let Some(worker) = &self.worker {
             let _ = worker.send.try_send(message);
         }

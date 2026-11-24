@@ -124,6 +124,26 @@ mod tests {
             read_frame::<_, ToGame>(&mut client).unwrap(),
             ToGame::Settings { ready: false, .. }
         ));
+        write_frame(
+            &mut client,
+            &ToDesktop::Game {
+                world: 2,
+                message: ServerMessage::Prompt(companion_protocol::Prompt {
+                    request: 5,
+                    text: "stay here".into(),
+                    aimed_mob: None,
+                    nearby_mobs: vec![],
+                }),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_frame::<_, ToGame>(&mut client).unwrap(),
+            ToGame::Game {
+                world: 2,
+                message: ClientMessage::Failed { request: 5 }
+            }
+        ));
         drop(client);
         server.join().unwrap();
         assert_eq!(shared.lock().unwrap().connected, 0);
@@ -177,7 +197,8 @@ fn serve(writer: &mut TcpStream, shared: &Shared) -> io::Result<()> {
     });
     let (results, jobs) = mpsc::channel();
     let mut generation = None;
-    let mut world_epoch = 0u64;
+    let mut world = 0u64;
+    let mut job_epoch = 0u64;
     let mut pending = None;
     let mut transcribing = false;
     let mut recording: Option<(Recording, Instant)> = None;
@@ -189,7 +210,7 @@ fn serve(writer: &mut TcpStream, shared: &Shared) -> io::Result<()> {
             recording = None;
             pending = None;
             transcribing = false;
-            world_epoch = world_epoch.wrapping_add(1);
+            job_epoch = job_epoch.wrapping_add(1);
             write_frame(
                 writer,
                 &ToGame::Settings {
@@ -210,17 +231,35 @@ fn serve(writer: &mut TcpStream, shared: &Shared) -> io::Result<()> {
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
         }
         for event in events {
+            if let Some(next_world) = event.world()
+                && next_world != world
+            {
+                world = next_world;
+                job_epoch = job_epoch.wrapping_add(1);
+                recording = None;
+                pending = None;
+                transcribing = false;
+            }
             match event {
                 ToDesktop::Auth { .. } => return Err(io::Error::other("duplicate authorization")),
-                ToDesktop::Game(ServerMessage::Prompt(prompt)) => {
+                ToDesktop::Game {
+                    message: ServerMessage::Prompt(prompt),
+                    ..
+                } => {
                     let request = prompt.request;
                     if !state.ready || pending.is_some() {
-                        write_frame(writer, &ToGame::Game(ClientMessage::Failed { request }))?;
+                        write_frame(
+                            writer,
+                            &ToGame::Game {
+                                world,
+                                message: ClientMessage::Failed { request },
+                            },
+                        )?;
                         continue;
                     }
                     let results = results.clone();
                     pending = Some(request);
-                    let epoch = world_epoch;
+                    let epoch = job_epoch;
                     let settings = state.settings.clone();
                     thread::spawn(move || {
                         let result = Provider::new()
@@ -228,7 +267,10 @@ fn serve(writer: &mut TcpStream, shared: &Shared) -> io::Result<()> {
                         let _ = results.send((epoch, Job::Game { request, result }));
                     });
                 }
-                ToDesktop::Game(ServerMessage::Outcome { text }) => {
+                ToDesktop::Game {
+                    message: ServerMessage::Outcome { text },
+                    ..
+                } => {
                     if state.settings.speak
                         && companion_protocol::valid_text(&text, companion_protocol::MAX_REPLY)
                         && speaking
@@ -246,8 +288,13 @@ fn serve(writer: &mut TcpStream, shared: &Shared) -> io::Result<()> {
                         }));
                     }
                 }
-                ToDesktop::Game(ServerMessage::Welcome) => {}
-                ToDesktop::VoiceStart if state.ready && state.settings.voice && !transcribing => {
+                ToDesktop::Game {
+                    message: ServerMessage::Welcome,
+                    ..
+                } => {}
+                ToDesktop::VoiceStart { .. }
+                    if state.ready && state.settings.voice && !transcribing =>
+                {
                     match Recording::start(state.settings.microphone.as_deref()) {
                         Ok(input) => {
                             recording = Some((input, Instant::now()));
@@ -261,10 +308,10 @@ fn serve(writer: &mut TcpStream, shared: &Shared) -> io::Result<()> {
                         Err(text) => write_frame(writer, &ToGame::Status { text })?,
                     }
                 }
-                ToDesktop::VoiceStop => {
+                ToDesktop::VoiceStop { .. } => {
                     if let Some((input, _)) = recording.take() {
                         let results = results.clone();
-                        let epoch = world_epoch;
+                        let epoch = job_epoch;
                         match input.finish() {
                             Ok((audio, _)) => {
                                 transcribing = true;
@@ -284,16 +331,16 @@ fn serve(writer: &mut TcpStream, shared: &Shared) -> io::Result<()> {
                         }
                     }
                 }
-                ToDesktop::VoiceCancel => {
+                ToDesktop::VoiceCancel { .. } => {
                     recording = None;
                 }
-                ToDesktop::WorldLeft => {
+                ToDesktop::WorldLeft { .. } => {
                     recording = None;
                     pending = None;
                     transcribing = false;
-                    world_epoch = world_epoch.wrapping_add(1);
+                    job_epoch = job_epoch.wrapping_add(1);
                 }
-                ToDesktop::VoiceStart => {}
+                ToDesktop::VoiceStart { .. } => {}
             }
         }
         if recording
@@ -309,7 +356,7 @@ fn serve(writer: &mut TcpStream, shared: &Shared) -> io::Result<()> {
             )?;
         }
         while let Ok((epoch, job)) = jobs.try_recv() {
-            if epoch != world_epoch {
+            if epoch != job_epoch {
                 continue;
             }
             let (reply, error) = match job {
@@ -334,7 +381,13 @@ fn serve(writer: &mut TcpStream, shared: &Shared) -> io::Result<()> {
                 write_frame(writer, &ToGame::Status { text })?;
             }
             if let Some(reply) = reply {
-                write_frame(writer, &ToGame::Game(reply))?;
+                write_frame(
+                    writer,
+                    &ToGame::Game {
+                        world,
+                        message: reply,
+                    },
+                )?;
             }
         }
     }

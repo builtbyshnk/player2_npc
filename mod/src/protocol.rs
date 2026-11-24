@@ -78,11 +78,24 @@ pub enum ClientMessage {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ToDesktop {
     Auth { version: u8, token: String },
-    Game(ServerMessage),
-    VoiceStart,
-    VoiceStop,
-    VoiceCancel,
-    WorldLeft,
+    Game { world: u64, message: ServerMessage },
+    VoiceStart { world: u64 },
+    VoiceStop { world: u64 },
+    VoiceCancel { world: u64 },
+    WorldLeft { world: u64 },
+}
+
+impl ToDesktop {
+    pub fn world(&self) -> Option<u64> {
+        match *self {
+            Self::Auth { .. } => None,
+            Self::Game { world, .. }
+            | Self::VoiceStart { world }
+            | Self::VoiceStop { world }
+            | Self::VoiceCancel { world }
+            | Self::WorldLeft { world } => Some(world),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -92,7 +105,10 @@ pub enum ToGame {
         ready: bool,
         push_to_talk: Option<String>,
     },
-    Game(ClientMessage),
+    Game {
+        world: u64,
+        message: ClientMessage,
+    },
     Status {
         text: String,
     },
@@ -167,6 +183,50 @@ mod tests {
         );
         let length = (MAX_FRAME as u32 + 1).to_be_bytes();
         assert!(read_frame::<_, Intent>(&mut length.as_slice()).is_err());
+    }
+
+    #[test]
+    fn requests_and_resolutions_keep_their_own_discriminants_and_world() {
+        let prompt = ToDesktop::Game {
+            world: 4,
+            message: ServerMessage::Prompt(Prompt {
+                request: 21,
+                text: "follow me".into(),
+                aimed_mob: None,
+                nearby_mobs: vec![],
+            }),
+        };
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &prompt).unwrap();
+        let decoded: ToDesktop = read_frame(&mut bytes.as_slice()).unwrap();
+        assert!(matches!(
+            decoded,
+            ToDesktop::Game {
+                world: 4,
+                message: ServerMessage::Prompt(Prompt { request: 21, .. })
+            }
+        ));
+
+        let reply = ToGame::Game {
+            world: 4,
+            message: ClientMessage::Resolve {
+                request: 21,
+                intent: Intent::Follow {},
+            },
+        };
+        bytes.clear();
+        write_frame(&mut bytes, &reply).unwrap();
+        let decoded: ToGame = read_frame(&mut bytes.as_slice()).unwrap();
+        assert!(matches!(
+            decoded,
+            ToGame::Game {
+                world: 4,
+                message: ClientMessage::Resolve {
+                    request: 21,
+                    intent: Intent::Follow {}
+                }
+            }
+        ));
     }
 
     #[test]
