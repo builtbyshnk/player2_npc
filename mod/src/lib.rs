@@ -229,7 +229,10 @@ impl EntityRenderer for CompanionRenderer {
             );
         };
         let walk = (body.walk_animation_pos * 0.6662).cos() * body.walk_animation_speed * 40.0;
-        for (x, angle, u, v) in [(-0.125, walk, 0.0, 16.0), (0.125, -walk, 16.0, 48.0)] {
+        for (x, angle, u, v, outer_u, outer_v) in [
+            (-0.125, walk, 0.0, 16.0, 0.0, 32.0),
+            (0.125, -walk, 16.0, 48.0, 0.0, 48.0),
+        ] {
             draw.push();
             draw.rotate_about([1.0, 0.0, 0.0], angle, [x, 0.75, 0.0]);
             cube(
@@ -238,6 +241,16 @@ impl EntityRenderer for CompanionRenderer {
                 [x + 0.125, 0.75, 0.125],
                 u,
                 v,
+                4.0,
+                12.0,
+                4.0,
+            );
+            cube(
+                draw,
+                [x - 0.14, -0.015, -0.14],
+                [x + 0.14, 0.765, 0.14],
+                outer_u,
+                outer_v,
                 4.0,
                 12.0,
                 4.0,
@@ -254,7 +267,20 @@ impl EntityRenderer for CompanionRenderer {
             12.0,
             4.0,
         );
-        for (x, angle, u, v) in [(-0.375, -walk, 40.0, 16.0), (0.375, walk, 32.0, 48.0)] {
+        cube(
+            draw,
+            [-0.265, 0.735, -0.14],
+            [0.265, 1.515, 0.14],
+            16.0,
+            32.0,
+            8.0,
+            12.0,
+            4.0,
+        );
+        for (x, angle, u, v, outer_u, outer_v) in [
+            (-0.375, -walk, 40.0, 16.0, 40.0, 32.0),
+            (0.375, walk, 32.0, 48.0, 48.0, 48.0),
+        ] {
             draw.push();
             draw.rotate_about([1.0, 0.0, 0.0], angle, [x, 1.375, 0.0]);
             cube(
@@ -263,6 +289,16 @@ impl EntityRenderer for CompanionRenderer {
                 [x + 0.125, 1.5, 0.125],
                 u,
                 v,
+                4.0,
+                12.0,
+                4.0,
+            );
+            cube(
+                draw,
+                [x - 0.14, 0.735, -0.14],
+                [x + 0.14, 1.515, 0.14],
+                outer_u,
+                outer_v,
                 4.0,
                 12.0,
                 4.0,
@@ -277,6 +313,16 @@ impl EntityRenderer for CompanionRenderer {
             [-0.25, 1.5, -0.25],
             [0.25, 2.0, 0.25],
             0.0,
+            0.0,
+            8.0,
+            8.0,
+            8.0,
+        );
+        cube(
+            draw,
+            [-0.27, 1.48, -0.27],
+            [0.27, 2.02, 0.27],
+            32.0,
             0.0,
             8.0,
             8.0,
