@@ -7,7 +7,7 @@ resolver = "3"
 edition = "2024"
 version = "0.1.0"
 license = "GPL-3.0-only"
-repository = "https://github.com/builtbyshnk/horizon-companion"
+repository = "https://github.com/builtbyshnk/player2_npc"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

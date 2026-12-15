@@ -20,7 +20,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-const MOD_URL: &str = "https://github.com/builtbyshnk/horizon-companion";
+const MOD_URL: &str = "https://github.com/builtbyshnk/player2_npc";
 const HORIZON_BUILD: &str = "nightly-2026-11-22-f1bb66f";
 
 fn main() {
