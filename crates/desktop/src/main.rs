@@ -9,11 +9,8 @@ mod provider;
 
 use bridge::{Shared, State};
 use companion_protocol::{Prompt, data_dir};
-use gpui::{prelude::*, *};
-use gpui_component::{
-    Root,
-    input::{Input, InputState},
-};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::{prelude::*, *};
 use provider::{Backend, Provider, Settings, credential};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -25,18 +22,13 @@ const HORIZON_BUILD: &str = "nightly-2026-11-22-f1bb66f";
 
 fn main() {
     let directory = data_dir();
-    let settings = directory
-        .as_ref()
-        .ok()
-        .and_then(|directory| {
-            serde_json::from_slice::<Settings>(
-                &std::fs::read(directory.join("settings.json")).ok()?,
-            )
+    let settings = directory.as_ref().ok().and_then(|directory| {
+        serde_json::from_slice::<Settings>(&std::fs::read(directory.join("settings.json")).ok()?)
             .ok()
-        })
-        .unwrap_or_default();
+    });
+    let has_saved_settings = settings.is_some();
     let shared = Arc::new(Mutex::new(State {
-        settings,
+        settings: settings.unwrap_or_default(),
         ..State::default()
     }));
     let bridge_status = directory
@@ -45,33 +37,41 @@ fn main() {
         .and_then(|directory| {
             bridge::start(directory, shared.clone()).map_err(|error| error.to_string())
         });
-    Application::new().run(move |cx| {
-        gpui_component::init(cx);
-        cx.activate(true);
-        let bounds = Bounds::centered(None, size(px(700.), px(790.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Horizon Companion".into()),
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            cx.activate(true);
+            let bounds = Bounds::centered(None, size(px(700.), px(790.)), cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Player 2 NPC".into()),
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            },
-            move |window, cx| {
-                let panel =
-                    cx.new(|cx| Panel::new(window, cx, shared, directory.ok(), bridge_status));
-                cx.new(|cx| Root::new(panel, window, cx))
-            },
-        )
-        .expect("open GPUI window");
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-    });
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let mut panel =
+                            Panel::new(window, cx, shared, directory.ok(), bridge_status);
+                        if has_saved_settings && panel.bridge_ok {
+                            panel.test_provider(cx);
+                        }
+                        panel
+                    })
+                },
+            )
+            .detach_and_log_err(cx);
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+        });
 }
 
 enum ResultEvent {
@@ -256,6 +256,10 @@ impl Panel {
                 return;
             }
         }
+        self.test_provider(cx);
+    }
+
+    fn test_provider(&mut self, cx: &mut Context<Self>) {
         let generation = {
             let mut live = self.shared.lock().unwrap();
             live.settings = self.settings.clone();
@@ -338,8 +342,8 @@ impl Render for Panel {
         div().id("app").size_full().overflow_y_scroll().bg(rgb(0x101722)).text_color(rgb(0xeff6ff))
             .p_6().flex().flex_col().gap_4()
             .child(div().flex().flex_col().gap_1()
-                .child(div().text_3xl().font_weight(FontWeight::BOLD).child("Horizon Companion"))
-                .child(div().text_sm().text_color(muted).child("Set up your personal companion for a dedicated Horizon server.")))
+                .child(div().text_3xl().font_weight(FontWeight::BOLD).child("Player 2 NPC"))
+                .child(div().text_sm().text_color(muted).child("Your AI teammate for dedicated Horizon servers.")))
             .child(div().flex().gap_3().text_sm()
                 .child(badge(if self.bridge_ok { "App online" } else { "App connection failed" }, self.bridge_ok, green))
                 .child(badge(if state.connected > 0 { "Mod connected" } else { "Waiting for mod" }, state.connected > 0, green))
@@ -396,6 +400,10 @@ impl Render for Panel {
                             .on_click(cx.listener(move |this, _, _, cx| { this.settings.microphone = Some(name.clone()); cx.notify(); }))
                     })))
                 .child(div().flex().items_center().gap_3().text_sm().child("Push-to-talk key").child(div().w(px(75.)).child(Input::new(&self.keybind)))))
+            .child(card().child(section("In Horizon"))
+                .child("/companion summon")
+                .child("/companion inventory")
+                .child("/companion say Can you give me 10 cobblestone?"))
             .child(div().flex().items_center().gap_3().child(button("save", "Save and test", true).on_click(cx.listener(|this, _, window, cx| this.save_test(window, cx))))
                 .child(div().text_sm().text_color(muted).child(self.status.clone())))
     }

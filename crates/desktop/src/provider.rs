@@ -8,11 +8,12 @@ use std::time::Duration;
 const GROQ: &str = "https://api.groq.com/openai/v1";
 const OLLAMA: &str = "http://127.0.0.1:11434";
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
-const SYSTEM: &str = "You are the player's friendly game companion. Reply with exactly one JSON object. \
-The only permitted shapes are {\"action\":\"chat\",\"text\":\"short reply\"}, {\"action\":\"follow\"}, \
+const SYSTEM: &str = "You are the player's friendly game companion. \
+The permitted action objects are {\"action\":\"chat\",\"text\":\"short reply\"}, {\"action\":\"follow\"}, \
 {\"action\":\"stay\"}, {\"action\":\"stop\"}, {\"action\":\"attack\",\"mob\":\"minecraft:zombie\"}, \
-and {\"action\":\"transfer\",\"item\":\"minecraft:diamond_sword\",\"count\":10}. \
+and {\"action\":\"transfer\",\"item\":\"minecraft:cobblestone\",\"count\":10}. \
 For attack without a specified species use an empty mob string. Transfer means giving an existing item to the owner. \
+A polite request like “Can you give me 10 cobblestone?” is a transfer request. Preserve the requested item and count. \
 The engine will report results. Do not say an action succeeded. For questions, ambiguity, and unsupported actions use chat. \
 Use lowercase full resource ids, short single-line text, and no extra fields.";
 
@@ -75,15 +76,20 @@ impl Provider {
             return Err("The message is empty or too long".into());
         }
         let input = json!({"message": prompt.text, "aimed_mob": prompt.aimed_mob, "nearby_mobs": prompt.nearby_mobs});
-        let messages = json!([
-            {"role":"system","content": SYSTEM},
-            {"role":"user","content": input.to_string()}
-        ]);
         let strict_groq = settings.backend == Backend::Groq
             && matches!(
                 settings.groq_model.as_str(),
                 "openai/gpt-oss-20b" | "openai/gpt-oss-120b"
             );
+        let format = if strict_groq {
+            r#"Return exactly one JSON object with the action object inside its "intent" field, for example {"intent":{"action":"follow"}}."#
+        } else {
+            "Return exactly one of these action objects as the entire JSON reply."
+        };
+        let messages = json!([
+            {"role":"system","content": format!("{SYSTEM} {format}")},
+            {"role":"user","content": input.to_string()}
+        ]);
         let (request, pointer) = match settings.backend {
             Backend::Groq => {
                 let mut request = json!({
@@ -108,25 +114,7 @@ impl Provider {
             ),
         };
         let body = read_json(send(request)?)?;
-        let value = body
-            .pointer(pointer)
-            .and_then(Value::as_str)
-            .ok_or("The model returned an empty reply")?;
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct StructuredReply {
-            intent: Intent,
-        }
-        let intent: Intent = if strict_groq {
-            serde_json::from_str::<StructuredReply>(value).map(|reply| reply.intent)
-        } else {
-            serde_json::from_str(value)
-        }
-        .map_err(|_| "The model returned an unsupported reply")?;
-        if !intent.validate() {
-            return Err("The model returned an invalid action".into());
-        }
-        Ok(intent)
+        decode_intent(&body, pointer, strict_groq)
     }
 
     pub fn transcribe(&self, wav: Vec<u8>) -> Result<String, String> {
@@ -165,6 +153,28 @@ impl Provider {
             .map_err(|_| "Set a Groq API key in the app first".to_string())?;
         Ok(self.http.post(format!("{GROQ}/{route}")).bearer_auth(key))
     }
+}
+
+fn decode_intent(body: &Value, pointer: &str, strict_groq: bool) -> Result<Intent, String> {
+    let value = body
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .ok_or("The model returned an empty reply")?;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StructuredReply {
+        intent: Intent,
+    }
+    let intent: Intent = if strict_groq {
+        serde_json::from_str::<StructuredReply>(value).map(|reply| reply.intent)
+    } else {
+        serde_json::from_str(value)
+    }
+    .map_err(|_| "The model returned an unsupported reply")?;
+    if !intent.validate() {
+        return Err("The model returned an invalid action".into());
+    }
+    Ok(intent)
 }
 
 fn groq_intent_schema() -> Value {
@@ -242,4 +252,33 @@ fn read_bytes(response: Response) -> Result<Vec<u8>, String> {
 fn read_json(response: Response) -> Result<Value, String> {
     serde_json::from_slice(&read_bytes(response)?)
         .map_err(|_| "The provider returned invalid data".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cobblestone_handoff_decodes_for_both_provider_formats() {
+        let action = json!({"action": "transfer", "item": "minecraft:cobblestone", "count": 10});
+        let wrapped = json!({"intent": action}).to_string();
+        let expected = Intent::Transfer {
+            item: "minecraft:cobblestone".into(),
+            count: 10,
+        };
+        for (body, pointer, strict) in [
+            (
+                json!({"choices": [{"message": {"content": wrapped}}]}),
+                "/choices/0/message/content",
+                true,
+            ),
+            (
+                json!({"message": {"content": action.to_string()}}),
+                "/message/content",
+                false,
+            ),
+        ] {
+            assert_eq!(decode_intent(&body, pointer, strict), Ok(expected.clone()));
+        }
+    }
 }

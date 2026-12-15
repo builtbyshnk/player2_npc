@@ -1,4 +1,4 @@
-# Host Horizon Companion
+# Host Player 2 NPC
 
 Use a dedicated Horizon server on the exact Nightly shown in the release notes. Use Minecraft account checks (`online_mode = true`) so a player’s saved companion and items belong to their authenticated UUID. Start on a copy of the world and keep the previous engine available for rollback.
 
@@ -27,6 +27,7 @@ Use an isolated dedicated world and two distinct online-mode accounts with match
 
 - Both players can summon, see, and command their own humanoid companion. A player cannot use the other companion’s inventory or send it orders. Verify assign and disable as an operator and verify that a regular player cannot use either command.
 - Try follow through doorways and around terrain, stay, and immediate stop. With multiple nearby zombies, a request without a clear target must ask for clarification. Aim at one and verify that the companion reaches and attacks it. Verify that requests to attack players or passive animals never change their health.
+- Deposit twelve cobblestone using `/companion inventory`. Ask `/companion say Can you give me 10 cobblestone?` twice. Confirm that the player receives ten on the first request and two on the second, with both counts reported in chat.
 - Deposit named or enchanted swords in one companion. Request ten with fewer in stock and again with a full player inventory. Check totals and item components after deposits, withdrawals, disconnection, dimension changes, companion death, and restarting the server.
 - Test a delayed provider response during `/companion stop`, disconnection, and dismissal. Confirm that old replies never start a new action. Test Groq and Ollama text with real credentials and a local model respectively.
 - Verify voice capture and owner-only replies. Check push-to-talk release, focus loss, mute, missing devices, and a modded client connected to a server without this mod. Confirm that microphone audio goes directly from the desktop app to Groq when voice is enabled.
@@ -36,6 +37,8 @@ The GitHub tag workflow builds and drafts the release only after the SDK package
 
 ## Current verification status
 
-The native mod compiles against the pinned Horizon source. A disposable Windows world using a source-built engine verified companion rendering and inventory deposits, restart recovery, and withdrawals. The test explicitly enabled the mod in an integrated world to exercise those paths. A dedicated-server export and a two-player test are still required.
+The native mod compiles against the pinned Horizon source. A disposable Windows world using a source-built engine verified companion rendering and inventory deposits, restart recovery, and withdrawals. The test explicitly enabled the mod in an integrated world to exercise those paths. A Launcher export and a two-player online-mode test are still required.
 
-Horizon Launcher 0.2.37 could not export the pinned Nightly because the signed mod SDK download returned HTTP 404. Once the SDK is available, repeat the export and the checks above on the pinned build. Keep the release in development until they pass.
+On Linux, a source-built client and dedicated server at the pinned commit verified the cobblestone handoff with the GPUI Kit desktop app and Qwen3 4B through an Ollama-compatible local endpoint. A single player summoned the companion, deposited twelve cobblestone, and received ten on the first request and two on the second. The client inventory and in-game replies agreed.
+
+The pinned commit has a signed SDK release. The exact Nightly was absent from the local Launcher installation, and the newer installed Nightly rejected the mod’s pin. Use the pinned build for Launcher exports and keep the release in development until packaging and the online-mode checks pass.

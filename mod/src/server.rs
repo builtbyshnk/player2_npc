@@ -438,7 +438,7 @@ fn begin(host: &mut dyn ServerHost, player: PlayerRef, text: String) -> Result<(
         let request = state.next_request;
         let session = state.players.entry(player.uuid()).or_default();
         if !session.ready {
-            return Err("Open Horizon Companion and test your provider.");
+            return Err("Open Player 2 NPC and test your provider.");
         }
         if session.pending.is_some()
             || session

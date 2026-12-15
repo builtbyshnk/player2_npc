@@ -28,7 +28,7 @@ impl Hooks for CompanionMod {
                 .map(|handler| Box::new(handler) as Box<dyn ResourceHandler<ItemResource>>)
         });
         let mut payloads = registrar.payload_handlers();
-        let mut registration = payloads.registrar("1");
+        let mut registration = payloads.registrar("1").optional();
         let input = registration.play_to_server_typed::<Payload>(
             PayloadId(format!("{NAMESPACE}:input")),
             |packet, cx| {

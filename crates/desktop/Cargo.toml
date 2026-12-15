@@ -3,13 +3,13 @@ name = "horizon-companion"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 companion-protocol = { path = "../protocol" }
 cpal = "0.16"
 getrandom = "0.3"
-gpui = "0.2.2"
-gpui-component = "0.5.1"
+gpui-kit = "1.0.0"
 hound = "3.5"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls"] }
 serde.workspace = true
