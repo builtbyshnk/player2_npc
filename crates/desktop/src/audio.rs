@@ -121,7 +121,39 @@ where
     )
 }
 
-pub fn play(wav: Vec<u8>) -> Result<(), String> {
+// Groq streams WAV with unknown RIFF and data lengths (0xffffffff). Once the
+// response is buffered, replace those sentinels with the actual lengths.
+fn finish_streamed_wav(wav: &mut [u8]) -> Result<(), String> {
+    if wav.len() < 12 || &wav[..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return Err("The provider returned unreadable audio".into());
+    }
+    let total = u32::try_from(wav.len() - 8).map_err(|_| "Audio reply is too large")?;
+    if wav[4..8] == u32::MAX.to_le_bytes() {
+        wav[4..8].copy_from_slice(&total.to_le_bytes());
+    }
+    let mut offset = 12usize;
+    while offset + 8 <= wav.len() {
+        let length = u32::from_le_bytes(wav[offset + 4..offset + 8].try_into().unwrap());
+        if &wav[offset..offset + 4] == b"data" && length == u32::MAX {
+            let actual =
+                u32::try_from(wav.len() - offset - 8).map_err(|_| "Audio reply is too large")?;
+            wav[offset + 4..offset + 8].copy_from_slice(&actual.to_le_bytes());
+            return Ok(());
+        }
+        let Some(next) = offset
+            .checked_add(8)
+            .and_then(|n| n.checked_add(length as usize))
+            .and_then(|n| n.checked_add((length & 1) as usize))
+        else {
+            return Err("The provider returned unreadable audio".into());
+        };
+        offset = next;
+    }
+    Ok(())
+}
+
+pub fn play(mut wav: Vec<u8>) -> Result<(), String> {
+    finish_streamed_wav(&mut wav)?;
     let mut reader = hound::WavReader::new(Cursor::new(wav))
         .map_err(|_| "The provider returned unreadable audio")?;
     let spec = reader.spec();
@@ -191,4 +223,21 @@ fn output<T: SizedSample + FromSample<i16>>(
         },
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn fixes_streamed_wav_lengths_after_other_chunks() {
+        let mut wav =
+            b"RIFF\xff\xff\xff\xffWAVEJUNK\x02\x00\x00\x00xxdata\xff\xff\xff\xff\x01\x02\x03\x04"
+                .to_vec();
+        super::finish_streamed_wav(&mut wav).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(wav[4..8].try_into().unwrap()) as usize,
+            wav.len() - 8
+        );
+        assert_eq!(&wav[26..30], &4u32.to_le_bytes());
+        assert_eq!(&wav[30..], &[1, 2, 3, 4]);
+    }
 }

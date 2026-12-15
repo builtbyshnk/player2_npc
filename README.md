@@ -6,8 +6,8 @@ An AI teammate you can summon on a dedicated Horizon server and talk to in natur
 
 ## Set up as a player
 
-1. Install [Horizon Launcher](https://playhorizon.dev/) and a Horizon instance on `nightly-2026-11-22-f1bb66f`. Get the address of a dedicated Horizon server whose operator has installed the matching mod.
-2. Open **Player 2 NPC** and use **Find instances** to check your Horizon version. In Horizon Launcher, select that instance and use **Add from GitHub** in Mods with `https://github.com/builtbyshnk/player2_npc`. Review the native-code dialog, build the mod, and launch the instance. The launcher uses the latest release when one exists and the default branch during development. Building requires the pinned SDK.
+1. Install [Horizon Launcher](https://playhorizon.dev/) and a Horizon instance on `nightly-2026-12-13-7ec3f5b`. Get the address of a dedicated Horizon server whose operator has installed the matching mod.
+2. Build the mod as described below and install `mod/target/horizon-mod/player2_npc.hmod` in your Horizon instance’s native mods folder. Enable it in Horizon Launcher, review the native-code dialog, build the mod, and launch the instance. Open **Player 2 NPC** and use **Find instances** to check your Horizon version.
 3. Pick **Groq** and enter your own API key, or start [Ollama](https://ollama.com/) locally and run `ollama pull qwen3:4b`. Click **Save and test** and keep the app open while playing.
 4. In game, run `/companion summon`. Stand nearby, open `/companion inventory`, and move at least ten cobblestone into the companion’s inventory.
 5. Close the menu and enter `/companion say Can you give me 10 cobblestone?` With room in your inventory, expect ten cobblestone and the reply “Transferred 10 of 10 requested cobblestone.”
@@ -36,15 +36,15 @@ The desktop UI uses [GPUI](https://github.com/zed-industries/gpui) and [GPUI Kit
 
 ```sh
 cargo test --workspace --locked
-cargo run --locked -p horizon-companion
+cargo run --locked -p player2_npc
 ```
 
-On Ubuntu, install the native build packages listed in the GitHub Actions workflow. The client mod shares its wire types with the desktop through `companion-protocol`.
+On Ubuntu, install the native build packages listed in the GitHub Actions workflow. The client mod shares its wire types with the desktop through `player2_npc_protocol`.
 
 The mod pins the exact Horizon commit recorded in `mod/horizon-mod.toml`. Install the matching `cargo-horizon-mod` tool and build from the mod directory.
 
 ```sh
-cargo install --locked --git https://github.com/horizon-rust/horizon --rev f1bb66f353cf67f2aa4665293fc75c8d91186fc7 cargo-horizon-mod
+cargo install --locked --git https://github.com/horizon-rust/horizon --rev 7ec3f5b46c2cd06bff377e8080bffef3e7edff19 cargo-horizon-mod
 cd mod
 cargo horizon-mod check
 cargo horizon-mod build

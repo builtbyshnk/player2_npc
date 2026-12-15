@@ -1,6 +1,6 @@
 use crate::audio::{self, Recording};
 use crate::provider::{Provider, Settings};
-use companion_protocol::{
+use player2_npc_protocol::{
     ClientMessage, Endpoint, ServerMessage, ToDesktop, ToGame, VERSION, read_frame, write_frame,
 };
 use std::fs::{self, OpenOptions};
@@ -128,7 +128,7 @@ mod tests {
             &mut client,
             &ToDesktop::Game {
                 world: 2,
-                message: ServerMessage::Prompt(companion_protocol::Prompt {
+                message: ServerMessage::Prompt(player2_npc_protocol::Prompt {
                     request: 5,
                     text: "stay here".into(),
                     aimed_mob: None,
@@ -153,7 +153,7 @@ mod tests {
 enum Job {
     Game {
         request: u64,
-        result: Result<companion_protocol::Intent, String>,
+        result: Result<player2_npc_protocol::Intent, String>,
     },
     Voice {
         result: Result<String, String>,
@@ -272,7 +272,7 @@ fn serve(writer: &mut TcpStream, shared: &Shared) -> io::Result<()> {
                     ..
                 } => {
                     if state.settings.speak
-                        && companion_protocol::valid_text(&text, companion_protocol::MAX_REPLY)
+                        && player2_npc_protocol::valid_text(&text, player2_npc_protocol::MAX_REPLY)
                         && speaking
                             .as_ref()
                             .is_none_or(thread::JoinHandle::is_finished)

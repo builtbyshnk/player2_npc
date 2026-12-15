@@ -8,9 +8,9 @@ mod bridge;
 mod provider;
 
 use bridge::{Shared, State};
-use companion_protocol::{Prompt, data_dir};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{prelude::*, *};
+use player2_npc_protocol::{Prompt, data_dir};
 use provider::{Backend, Provider, Settings, credential};
 use std::path::{Path, PathBuf};
 use std::process::Command;

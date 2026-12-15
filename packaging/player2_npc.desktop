@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Player 2 NPC
+Exec=player2_npc
+Icon=player2_npc
+Categories=Game;
+Terminal=false

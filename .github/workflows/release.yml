@@ -20,7 +20,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libdbus-1-dev libfontconfig1-dev libvulkan-dev libwayland-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev patchelf
       - run: rustup toolchain install 1.99.1 --profile minimal
-      - run: cargo +1.99.1 build --locked --release -p horizon-companion
+      - run: cargo +1.99.1 build --locked --release -p player2_npc
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -32,13 +32,13 @@ jobs:
       - if: runner.os == 'Linux'
         shell: bash
         run: |
-          mkdir -p dist AppDir/usr/share/doc/horizon-companion
-          cp LICENSE AppDir/usr/share/doc/horizon-companion/
+          mkdir -p dist AppDir/usr/share/doc/player2_npc
+          cp LICENSE AppDir/usr/share/doc/player2_npc/
           curl --fail --silent --show-error --location https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage -o linuxdeploy.AppImage
           chmod +x linuxdeploy.AppImage
           APPIMAGE_EXTRACT_AND_RUN=1 OUTPUT=HorizonCompanion-linux-x86_64.AppImage ./linuxdeploy.AppImage \
-            --appdir AppDir --executable target/release/horizon-companion \
-            --desktop-file packaging/horizon-companion.desktop --icon-file packaging/horizon-companion.svg --output appimage
+            --appdir AppDir --executable target/release/player2_npc \
+            --desktop-file packaging/player2_npc.desktop --icon-file packaging/player2_npc.svg --output appimage
           mv HorizonCompanion-linux-x86_64.AppImage dist/
       - uses: actions/upload-artifact@v4
         with:
@@ -52,7 +52,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: rustup toolchain install 1.99.1 --profile minimal
-      - run: cargo +1.99.1 install --locked --git https://github.com/horizon-rust/horizon --rev f1bb66f353cf67f2aa4665293fc75c8d91186fc7 cargo-horizon-mod
+      - run: rustup target add wasm32-unknown-unknown --toolchain 1.99.1
+      - run: cargo +1.99.1 install --locked --git https://github.com/horizon-rust/horizon --rev 7ec3f5b46c2cd06bff377e8080bffef3e7edff19 cargo-horizon-mod
       - working-directory: mod
         run: |
           cargo +1.99.1 horizon-mod check
@@ -83,4 +84,4 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           sha256sum -- * > SHA256SUMS
-          gh release create "$RELEASE_TAG" --verify-tag --draft --generate-notes --title "Horizon Companion $RELEASE_TAG" -- ./*
+          gh release create "$RELEASE_TAG" --verify-tag --draft --generate-notes --title "Player 2 NPC $RELEASE_TAG" -- ./*

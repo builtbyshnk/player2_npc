@@ -173,7 +173,7 @@ pub fn command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>) ->
             tell(
                 host,
                 player,
-                "This version of Horizon Companion supports dedicated Horizon servers.",
+                "This version of Player 2 NPC supports dedicated Horizon servers.",
             );
         }
         return Flow::Cancel;
@@ -465,7 +465,7 @@ fn begin(host: &mut dyn ServerHost, player: PlayerRef, text: String) -> Result<(
             .collect(),
     });
     if !send(host, player, &message) {
-        return Err("Could not reach the Horizon Companion client mod.");
+        return Err("Could not reach the Player 2 NPC client mod.");
     }
     if let Some(session) = STATE.lock().unwrap().players.get_mut(&player.uuid()) {
         session.pending = Some(Pending {

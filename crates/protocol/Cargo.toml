@@ -1,5 +1,5 @@
 [package]
-name = "companion-protocol"
+name = "player2_npc_protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

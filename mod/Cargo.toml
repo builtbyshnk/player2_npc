@@ -1,5 +1,5 @@
 [package]
-name = "mod-horizon_companion"
+name = "mod-player2_npc"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
@@ -10,4 +10,4 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [package.metadata.horizon-mod]
-id = "horizon_companion"
+id = "player2_npc"

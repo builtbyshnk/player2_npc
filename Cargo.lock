@@ -1030,7 +1030,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "companion-protocol"
+name = "player2_npc_protocol"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -3310,10 +3310,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "horizon-companion"
+name = "player2_npc"
 version = "0.1.0"
 dependencies = [
- "companion-protocol",
+ "player2_npc_protocol",
  "cpal",
  "getrandom 0.3.4",
  "gpui-kit",

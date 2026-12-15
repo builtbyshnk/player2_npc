@@ -6,8 +6,8 @@ use mod_api::*;
 use protocol::{ClientMessage, MAX_FRAME, ServerMessage};
 use std::sync::{Arc, OnceLock};
 
-const KIND: &str = "horizon_companion:companion";
-const NAMESPACE: &str = "horizon_companion";
+const KIND: &str = "player2_npc:companion";
+const NAMESPACE: &str = "player2_npc";
 
 #[derive(PayloadCodec)]
 struct Payload {
@@ -33,7 +33,7 @@ impl Hooks for CompanionMod {
             PayloadId(format!("{NAMESPACE}:input")),
             |packet, cx| {
                 if packet.bytes.len() <= MAX_FRAME
-                    && let Ok(input) = serde_json::from_slice::<ClientMessage>(&packet.bytes)
+                    && let Ok(input) = ::serde_json::from_slice::<ClientMessage>(&packet.bytes)
                 {
                     if !server::dedicated() {
                         return Ok(());
@@ -41,7 +41,7 @@ impl Hooks for CompanionMod {
                     let player = cx.player().map_err(|e| format!("{e:?}"))?;
                     if matches!(input, ClientMessage::Ready { .. })
                         && let Some(token) = TO_CLIENT.get()
-                        && let Ok(bytes) = serde_json::to_vec(&ServerMessage::Welcome)
+                        && let Ok(bytes) = ::serde_json::to_vec(&ServerMessage::Welcome)
                     {
                         let _ = token.reply(cx, &Payload { bytes });
                     }
@@ -55,7 +55,7 @@ impl Hooks for CompanionMod {
             PayloadId(format!("{NAMESPACE}:output")),
             |packet, _| {
                 if packet.bytes.len() <= MAX_FRAME
-                    && let Ok(message) = serde_json::from_slice::<ServerMessage>(&packet.bytes)
+                    && let Ok(message) = ::serde_json::from_slice::<ServerMessage>(&packet.bytes)
                 {
                     client::CLIENT.lock().unwrap().desktop(message);
                 }
@@ -131,7 +131,7 @@ impl Hooks for CompanionMod {
         let messages = client::CLIENT.lock().unwrap().tick(host);
         if let Some(token) = TO_SERVER.get() {
             for message in messages {
-                if let Ok(bytes) = serde_json::to_vec(&message) {
+                if let Ok(bytes) = ::serde_json::to_vec(&message) {
                     let _ = token.send(host, &Payload { bytes });
                 }
             }
@@ -179,7 +179,7 @@ fn send(host: &mut dyn ServerHost, player: PlayerRef, message: &ServerMessage) -
     let Some(token) = TO_CLIENT.get() else {
         return false;
     };
-    let Ok(bytes) = serde_json::to_vec(message) else {
+    let Ok(bytes) = ::serde_json::to_vec(message) else {
         return false;
     };
     token.send(host, player, &Payload { bytes }).is_ok()
@@ -198,7 +198,7 @@ impl EntityRenderer for CompanionRenderer {
         };
         draw.rotate_about([0.0, 1.0, 0.0], -body.body_rot, [0.0; 3]);
         let face =
-            Some(CubeFace::new("horizon_companion:entity/white").with_uv([0.0, 0.0, 16.0, 16.0]));
+            Some(CubeFace::new("player2_npc:entity/white").with_uv([0.0, 0.0, 16.0, 16.0]));
         let cube = |draw: &mut dyn BlockEntityDrawContext, from: [f32; 3], to: [f32; 3], tint| {
             draw.cube(
                 from.map(|v| v * 16.0),

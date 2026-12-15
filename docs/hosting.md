@@ -2,11 +2,11 @@
 
 Use a dedicated Horizon server on the exact Nightly shown in the release notes. Use Minecraft account checks (`online_mode = true`) so a player’s saved companion and items belong to their authenticated UUID. Start on a copy of the world and keep the previous engine available for rollback.
 
-1. Use Horizon Launcher to install and prepare the pinned build on the same OS and architecture as the server. The first supported target is `nightly-2026-11-22-f1bb66f`.
+1. Use Horizon Launcher to install and prepare the pinned build on the same OS and architecture as the server. The first supported target is `nightly-2026-12-13-7ec3f5b`.
 2. Extract the native mod package into a fresh directory containing `horizon-mod.toml`, `Cargo.toml`, and `src/`. Review the native source and build the export. Keep any existing native mods together in the build input directory if the server already needs them.
 
    ```sh
-   horizon-launcher native-build /path/to/extracted-mod --server-output /path/to/companion-engine --version nightly-2026-11-22-f1bb66f --trust-native-code
+   horizon-launcher native-build /path/to/extracted-mod --server-output /path/to/companion-engine --version nightly-2026-12-13-7ec3f5b --trust-native-code
    ```
 
 3. Back up your server and record its current `engine.path`. Set the new path to the engine binary printed by the export. Use an absolute path and the `.exe` suffix on Windows when present.
@@ -41,4 +41,4 @@ The native mod compiles against the pinned Horizon source. A disposable Windows 
 
 On Linux, a source-built client and dedicated server at the pinned commit verified the cobblestone handoff with the GPUI Kit desktop app and Qwen3 4B through an Ollama-compatible local endpoint. A single player summoned the companion, deposited twelve cobblestone, and received ten on the first request and two on the second. The client inventory and in-game replies agreed.
 
-The pinned commit has a signed SDK release. The exact Nightly was absent from the local Launcher installation, and the newer installed Nightly rejected the mod’s pin. Use the pinned build for Launcher exports and keep the release in development until packaging and the online-mode checks pass.
+A Launcher server export for Nightly `7ec3f5b` started copies of both Katy worlds and registered the companion commands. A two-player online-mode test and clean-platform packaging checks are still required.

@@ -1,4 +1,4 @@
-use companion_protocol::{Intent, MAX_PROMPT, Prompt, valid_text};
+use player2_npc_protocol::{Intent, MAX_PROMPT, Prompt, valid_text};
 use reqwest::blocking::{Client, RequestBuilder, Response, multipart};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -62,6 +62,7 @@ pub struct Provider {
 impl Provider {
     pub fn new() -> Result<Self, String> {
         let http = Client::builder()
+            .user_agent(concat!("player2-npc/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(18))
             .redirect(reqwest::redirect::Policy::none())
@@ -86,8 +87,13 @@ impl Provider {
         } else {
             "Return exactly one of these action objects as the entire JSON reply."
         };
+        let guidance = if settings.backend == Backend::Ollama {
+            " Classify the player request. Use transfer for requests to give, hand, or bring items, even while following; use follow only when explicitly asked to follow. Do not assume inventory. Examples: give me 10 grass -> {\"action\":\"transfer\",\"item\":\"minecraft:grass_block\",\"count\":10}; give me 5 torches -> {\"action\":\"transfer\",\"item\":\"minecraft:torch\",\"count\":5}; follow me -> {\"action\":\"follow\"}; stay -> {\"action\":\"stay\"}."
+        } else {
+            ""
+        };
         let messages = json!([
-            {"role":"system","content": format!("{SYSTEM} {format}")},
+            {"role":"system","content": format!("{SYSTEM} {format}{guidance}")},
             {"role":"user","content": input.to_string()}
         ]);
         let (request, pointer) = match settings.backend {
@@ -108,7 +114,7 @@ impl Provider {
             Backend::Ollama => (
                 self.http.post(format!("{OLLAMA}/api/chat")).json(&json!({
                     "model": settings.ollama_model, "messages": messages, "stream": false,
-                    "format": "json", "think": false, "options": {"num_predict": 350}
+                    "format": ollama_intent_schema(), "think": false, "options": {"num_predict": 350, "temperature": 0}
                 })),
                 "/message/content",
             ),
@@ -177,7 +183,19 @@ fn decode_intent(body: &Value, pointer: &str, strict_groq: bool) -> Result<Inten
     Ok(intent)
 }
 
-fn groq_intent_schema() -> Value {
+fn ollama_intent_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["chat", "follow", "stay", "stop", "attack", "transfer"]},
+            "text": {"type": "string"}, "mob": {"type": "string"},
+            "item": {"type": "string"}, "count": {"type": "integer"}
+        },
+        "required": ["action"], "additionalProperties": false
+    })
+}
+
+fn intent_schema() -> Value {
     let variants = [
         ("chat", json!({"text": {"type": "string"}})),
         ("follow", json!({})),
@@ -200,12 +218,16 @@ fn groq_intent_schema() -> Value {
             })
         })
         .collect();
+    json!({"anyOf": variants})
+}
+
+fn groq_intent_schema() -> Value {
     json!({
         "type": "json_schema",
         "json_schema": {
             "name": "companion_reply", "strict": true,
             "schema": {
-                "type": "object", "properties": {"intent": {"anyOf": variants}},
+                "type": "object", "properties": {"intent": intent_schema()},
                 "required": ["intent"], "additionalProperties": false
             }
         }
