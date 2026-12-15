@@ -60,6 +60,8 @@ struct Session {
     pending: Option<Pending>,
     input: Option<String>,
     last_prompt: Option<Instant>,
+    name: Option<String>,
+    name_dirty: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -70,6 +72,7 @@ struct Body {
     menu: Option<i32>,
     open_inventory: bool,
     repath: u8,
+    pickup_tick: u8,
     configured: bool,
 }
 
@@ -78,6 +81,7 @@ enum Order {
     Stay,
     Follow,
     Attack(EntityRef, Instant),
+    Defend,
 }
 
 struct Pending {
@@ -118,6 +122,12 @@ pub fn receive(player: PlayerRef, input: ClientMessage) {
                 session.input = None;
             }
             session.ready = ready;
+        }
+        ClientMessage::SetName { name } if valid_text(&name, 32) => {
+            if session.name.as_deref() != Some(name.as_str()) {
+                session.name = Some(name);
+                session.name_dirty = true;
+            }
         }
         ClientMessage::Transcript { text }
             if session.ready
@@ -269,21 +279,25 @@ fn summon(host: &mut dyn ServerHost, player: PlayerRef) -> Result<&'static str, 
     STATE.lock().unwrap().players.entry(owner).or_default().body = Some(Body {
         entity,
         level,
-        order: Order::Stay,
+        order: Order::Follow,
         menu: None,
         open_inventory: false,
         repath: 0,
+        pickup_tick: 0,
         configured: false,
     });
-    Ok("Companion summoned. Use /companion say to talk.")
+    Ok("Companion summoned and following you. Use /companion say to talk.")
 }
 
 fn configure(host: &mut dyn ServerHost, player: PlayerRef, mob: MobRef) {
     let entity = mob.entity();
-    let name = player.profile(host).map_or_else(
-        || "Companion".to_string(),
-        |profile| format!("{}'s companion", profile.name),
-    );
+    let name = STATE
+        .lock()
+        .unwrap()
+        .players
+        .get(&player.uuid())
+        .and_then(|session| session.name.clone())
+        .unwrap_or_else(|| "Companion".to_string());
     let _ = entity.set_custom_name(host, Some(Text::literal(name)));
     entity.set_custom_name_visible(host, true);
     entity.set_silent(host, true);
@@ -424,6 +438,49 @@ fn transfer(
         }
         Ok(sent)
     })
+}
+
+fn collect_dropped_items(host: &mut dyn ServerHost, player: PlayerRef, body: Body) {
+    let Some(position) = body.entity.position(host) else {
+        return;
+    };
+    let entities = body
+        .level
+        .entities_in(host, position.map(|v| v - 2.0), position.map(|v| v + 2.0))
+        .unwrap_or_default();
+    let storage = inventory(player.uuid());
+    for entity in entities {
+        let Some(item) = host.item_entity(entity) else {
+            continue;
+        };
+        if item.owner(host) != Some(player.entity())
+            || item.pickup_delay(host).is_none_or(|delay| delay > 0)
+        {
+            continue;
+        }
+        if entity.position(host).is_none_or(|at| {
+            at.into_iter()
+                .zip(position)
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f64>()
+                > 4.0
+        }) {
+            continue;
+        }
+        let place = ItemPlace::ItemEntity { id: entity.id() };
+        let Some(stack) = place.stack(host) else {
+            continue;
+        };
+        let resource = ItemResource::of(&stack);
+        let _ = host.transaction(|host, tx| {
+            let inserted = storage.insert_any(host, tx, &resource, stack.count());
+            let extracted = place.extract(host, tx, &resource, inserted);
+            if inserted != extracted || inserted == 0 {
+                return Err(());
+            }
+            Ok(())
+        });
+    }
 }
 
 fn begin(host: &mut dyn ServerHost, player: PlayerRef, text: String) -> Result<(), &'static str> {
@@ -620,19 +677,101 @@ fn apply(
             set_order(host, owner, Order::Stay);
             "Staying here.".into()
         }
+        Intent::Inventory {} => {
+            let items = inventory(owner);
+            let mut totals = std::collections::BTreeMap::<String, u32>::new();
+            for slot in 0..SLOTS {
+                if let Some(resource) = items.resource(host, slot) {
+                    let name = resource
+                        .item()
+                        .id(host)
+                        .trim_start_matches("minecraft:")
+                        .replace('_', " ");
+                    *totals.entry(name).or_default() += items.amount(host, slot);
+                }
+            }
+            if totals.is_empty() {
+                "My inventory is empty.".into()
+            } else {
+                format!(
+                    "I am carrying: {}.",
+                    totals
+                        .iter()
+                        .map(|(name, count)| format!("{count} {name}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        }
+        Intent::GiveAll {} => {
+            if !near(host, player, current.entity, 8.0) {
+                return "Move closer to your companion.".into();
+            }
+            let carried = inventory(owner);
+            let Some(received) = player.entity().capability(host, &ENTITY_ITEMS, ()) else {
+                return "Your inventory is unavailable.".into();
+            };
+            let moved = host.transaction(|host, tx| {
+                let mut total = 0u32;
+                for slot in 0..SLOTS {
+                    let Some(resource) = carried.resource(host, slot) else {
+                        continue;
+                    };
+                    let amount = carried.amount(host, slot);
+                    let inserted = received.insert_any(host, tx, &resource, amount);
+                    if carried.extract(host, tx, slot, &resource, inserted) != inserted {
+                        return Err(());
+                    }
+                    total += inserted;
+                }
+                Ok(total)
+            });
+            match moved {
+                Ok(0) => {
+                    "I have nothing I can give you; my inventory may be empty or yours full.".into()
+                }
+                Ok(n) => format!("Gave you {n} items from my inventory."),
+                Err(()) => "The inventory changed; please try again.".into(),
+            }
+        }
+        Intent::Defend {} => {
+            set_order(host, owner, Order::Defend);
+            "I will defend you from nearby hostile mobs.".into()
+        }
         Intent::Transfer { item, count } => {
             if !near(host, player, current.entity, 8.0) {
                 return "Move closer to your companion.".into();
             }
             match transfer(host, player, &item, count) {
-                Ok(0) => {
-                    "Transferred 0 items. I may be out of stock, or your inventory may be full."
-                        .into()
+                Ok(sent) => {
+                    let missing = u32::from(count).saturating_sub(sent);
+                    let created = if missing > 0 {
+                        let Some(key) = Identifier::parse(&item)
+                            .ok()
+                            .and_then(|id| host.item_key(&id))
+                        else {
+                            return format!(
+                                "I don't recognize {item}; gave you {sent} from my inventory."
+                            );
+                        };
+                        let Some(received) = player.entity().capability(host, &ENTITY_ITEMS, ())
+                        else {
+                            return "Your inventory is unavailable.".into();
+                        };
+                        let resource = ItemResource::of(&ItemStack::of(key));
+                        host.transaction(|host, tx| {
+                            Ok::<_, ()>(received.insert_any(host, tx, &resource, missing))
+                        })
+                        .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    format!(
+                        "Gave you {} of {count} {}: {sent} from my inventory and {created} created.",
+                        sent + created,
+                        item.trim_start_matches("minecraft:").replace('_', " ")
+                    )
                 }
-                Ok(sent) => format!(
-                    "Transferred {sent} of {count} requested {}.",
-                    item.trim_start_matches("minecraft:").replace('_', " ")
-                ),
                 Err(error) => error.into(),
             }
         }
@@ -751,6 +890,12 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
         if !current.configured {
             configure(host, player, mob);
         }
+        if current.pickup_tick == 0 {
+            collect_dropped_items(host, player, current);
+            change_body(owner, |body| body.pickup_tick = 9);
+        } else {
+            change_body(owner, |body| body.pickup_tick -= 1);
+        }
         if current.menu.is_some() && !near(host, player, current.entity, 8.0) {
             close_menu(host, player);
         }
@@ -760,7 +905,7 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
                 tell(host, player, error);
             }
         }
-        let (input, pending) = {
+        let (input, pending, rename) = {
             let mut state = STATE.lock().unwrap();
             let Some(session) = state.players.get_mut(&owner) else {
                 continue;
@@ -774,8 +919,18 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
             } else {
                 None
             };
-            (session.input.take(), answer)
+            let rename = if std::mem::take(&mut session.name_dirty) {
+                session.name.clone()
+            } else {
+                None
+            };
+            (session.input.take(), answer, rename)
         };
+        if let Some(name) = rename {
+            let _ = current
+                .entity
+                .set_custom_name(host, Some(Text::literal(name)));
+        }
         if let Some(mut pending) = pending {
             let answer = if pending.expires <= Instant::now() {
                 "The provider timed out. Try again.".to_string()
@@ -796,6 +951,35 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
         };
         match next.order {
             Order::Stay => {}
+            Order::Defend => {
+                let threatened = targets(host, player, level)
+                    .1
+                    .into_iter()
+                    .filter(|target| {
+                        host.mob(target.entity)
+                            .and_then(|mob| mob.target(host))
+                            .is_some_and(|victim| victim.entity() == player.entity())
+                            || host
+                                .living(player.entity())
+                                .and_then(|living| living.last_attacker(host))
+                                == Some(target.entity)
+                    })
+                    .min_by_key(|target| target.entity.id());
+                if let Some(target) = threatened {
+                    if let Some(victim) = host.living(target.entity) {
+                        mob.set_target(host, Some(victim));
+                    }
+                } else if near(host, player, next.entity, 2.5) {
+                    mob.stop(host);
+                } else if next.repath == 0 {
+                    if let Some(position) = player.entity().position(host) {
+                        mob.move_to(host, position, 1.15);
+                    }
+                    change_body(owner, |body| body.repath = 9);
+                } else {
+                    change_body(owner, |body| body.repath -= 1);
+                }
+            }
             Order::Follow => {
                 if next.repath == 0 {
                     if near(host, player, next.entity, 2.5) {

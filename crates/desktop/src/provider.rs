@@ -10,9 +10,9 @@ const OLLAMA: &str = "http://127.0.0.1:11434";
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
 const SYSTEM: &str = "You are the player's friendly game companion. \
 The permitted action objects are {\"action\":\"chat\",\"text\":\"short reply\"}, {\"action\":\"follow\"}, \
-{\"action\":\"stay\"}, {\"action\":\"stop\"}, {\"action\":\"attack\",\"mob\":\"minecraft:zombie\"}, \
+{\"action\":\"stay\"}, {\"action\":\"stop\"}, {\"action\":\"inventory\"}, {\"action\":\"give_all\"}, {\"action\":\"defend\"}, {\"action\":\"attack\",\"mob\":\"minecraft:zombie\"}, \
 and {\"action\":\"transfer\",\"item\":\"minecraft:cobblestone\",\"count\":10}. \
-For attack without a specified species use an empty mob string. Transfer means giving an existing item to the owner. \
+Use inventory when asked what you carry, and give_all when asked to give everything you carry. Use defend when asked to protect the player or fight alongside them. For attack without a specified species use an empty mob string. Transfer means giving the requested items to the owner. \
 A polite request like “Can you give me 10 cobblestone?” is a transfer request. Preserve the requested item and count. \
 The engine will report results. Do not say an action succeeded. For questions, ambiguity, and unsupported actions use chat. \
 Use lowercase full resource ids, short single-line text, and no extra fields.";
@@ -28,6 +28,8 @@ pub enum Backend {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
+    pub companion_name: String,
+    pub companion_skin: String,
     pub backend: Backend,
     pub groq_model: String,
     pub ollama_model: String,
@@ -40,6 +42,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            companion_name: "Companion".into(),
+            companion_skin: "teal".into(),
             backend: Backend::Groq,
             groq_model: "openai/gpt-oss-20b".into(),
             ollama_model: "qwen3:4b".into(),
@@ -187,7 +191,7 @@ fn ollama_intent_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["chat", "follow", "stay", "stop", "attack", "transfer"]},
+            "action": {"type": "string", "enum": ["chat", "follow", "stay", "stop", "inventory", "give_all", "defend", "attack", "transfer"]},
             "text": {"type": "string"}, "mob": {"type": "string"},
             "item": {"type": "string"}, "count": {"type": "integer"}
         },
@@ -201,6 +205,9 @@ fn intent_schema() -> Value {
         ("follow", json!({})),
         ("stay", json!({})),
         ("stop", json!({})),
+        ("inventory", json!({})),
+        ("give_all", json!({})),
+        ("defend", json!({})),
         ("attack", json!({"mob": {"type": "string"}})),
         (
             "transfer",
@@ -279,6 +286,22 @@ fn read_json(response: Response) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_and_defense_actions_decode() {
+        for (action, expected) in [
+            ("inventory", Intent::Inventory {}),
+            ("give_all", Intent::GiveAll {}),
+            ("defend", Intent::Defend {}),
+        ] {
+            let content = json!({"intent": {"action": action}}).to_string();
+            let reply = json!({"choices": [{"message": {"content": content}}]});
+            assert_eq!(
+                decode_intent(&reply, "/choices/0/message/content", true),
+                Ok(expected)
+            );
+        }
+    }
 
     #[test]
     fn cobblestone_handoff_decodes_for_both_provider_formats() {

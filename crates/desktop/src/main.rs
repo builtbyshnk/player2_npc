@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 const MOD_URL: &str = "https://github.com/builtbyshnk/player2_npc";
-const HORIZON_BUILD: &str = "nightly-2026-11-22-f1bb66f";
+const HORIZON_BUILD: &str = "nightly-2026-12-13-7ec3f5b";
 
 fn main() {
     let directory = data_dir();
@@ -41,8 +41,13 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            cx.text_system()
+                .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+                    "../assets/Lexend.ttf"
+                ))])
+                .expect("load Lexend font");
             cx.activate(true);
-            let bounds = Bounds::centered(None, size(px(700.), px(790.)), cx);
+            let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -80,11 +85,21 @@ enum ResultEvent {
     Instances(Result<Vec<String>, String>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Companion,
+    Provider,
+    Voice,
+    Horizon,
+}
+
 struct Panel {
+    page: Page,
     shared: Shared,
     directory: Option<PathBuf>,
     bridge_ok: bool,
     settings: Settings,
+    companion_name: Entity<InputState>,
     groq_key: Entity<InputState>,
     model: Entity<InputState>,
     keybind: Entity<InputState>,
@@ -119,9 +134,13 @@ impl Panel {
             .map(|error| format!("Local mod connection unavailable. {error}"))
             .unwrap_or_else(|| "Choose a provider and test the connection.".into());
         let panel = Self {
+            page: Page::Companion,
             shared,
             directory,
             bridge_ok: bridge.is_ok(),
+            companion_name: cx.new(|cx| {
+                InputState::new(window, cx).default_value(settings.companion_name.clone())
+            }),
             groq_key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("Paste a Groq API key")
@@ -215,6 +234,13 @@ impl Panel {
     }
 
     fn save_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.companion_name.read(cx).value().trim().to_string();
+        if !player2_npc_protocol::valid_text(&name, 32) {
+            self.status = "Enter a companion name of up to 32 bytes.".into();
+            cx.notify();
+            return;
+        }
+        self.settings.companion_name = name;
         let key = self.keybind.read(cx).value();
         let key = key.trim();
         if key.len() != 1 || !key.as_bytes()[0].is_ascii_alphanumeric() {
@@ -257,6 +283,38 @@ impl Panel {
             }
         }
         self.test_provider(cx);
+    }
+
+    fn save_companion(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let name = self.companion_name.read(cx).value().trim().to_string();
+        if !player2_npc_protocol::valid_text(&name, 32) {
+            self.status = "Enter a companion name of up to 32 bytes.".into();
+        } else if let Some(directory) = &self.directory {
+            // Preserve other saved settings when editing only the companion.
+            let path = directory.join("settings.json");
+            let mut saved = std::fs::read(&path)
+                .ok()
+                .and_then(|data| serde_json::from_slice::<Settings>(&data).ok())
+                .unwrap_or_default();
+            saved.companion_name = name.clone();
+            saved.companion_skin = self.settings.companion_skin.clone();
+            if serde_json::to_vec_pretty(&saved)
+                .map_err(std::io::Error::other)
+                .and_then(|data| std::fs::write(path, data))
+                .is_ok()
+            {
+                self.settings.companion_name = name;
+                let mut live = self.shared.lock().unwrap();
+                live.settings.companion_name = self.settings.companion_name.clone();
+                live.generation = live.generation.wrapping_add(1);
+                self.status = "Companion settings saved.".into();
+            } else {
+                self.status = "Could not save your companion preview.".into();
+            }
+        } else {
+            self.status = "Settings directory unavailable.".into();
+        }
+        cx.notify();
     }
 
     fn test_provider(&mut self, cx: &mut Context<Self>) {
@@ -339,15 +397,55 @@ impl Render for Panel {
                 .text_color(rgb(0xd0e5f7))
                 .child(title)
         };
-        div().id("app").size_full().overflow_y_scroll().bg(rgb(0x101722)).text_color(rgb(0xeff6ff))
-            .p_6().flex().flex_col().gap_4()
-            .child(div().flex().flex_col().gap_1()
-                .child(div().text_3xl().font_weight(FontWeight::BOLD).child("Player 2 NPC"))
-                .child(div().text_sm().text_color(muted).child("Your AI teammate for dedicated Horizon servers.")))
-            .child(div().flex().gap_3().text_sm()
-                .child(badge(if self.bridge_ok { "App online" } else { "App connection failed" }, self.bridge_ok, green))
-                .child(badge(if state.connected > 0 { "Mod connected" } else { "Waiting for mod" }, state.connected > 0, green))
-                .child(badge(if state.ready { "Provider ready" } else { "Provider untested" }, state.ready, green)))
+        let page = self.page;
+        let (title, subtitle) = match page {
+            Page::Companion => (
+                "Customize Your Companion",
+                "Create and personalize your AI teammate for Horizon.",
+            ),
+            Page::Provider => (
+                "AI Provider",
+                "Choose how your companion thinks and responds.",
+            ),
+            Page::Voice => ("Voice", "Set up your microphone and push-to-talk."),
+            Page::Horizon => (
+                "Horizon Setup",
+                "Connect your launcher and summon your companion.",
+            ),
+        };
+        div().id("app").font_family("Lexend").size_full().flex().bg(rgb(0x11111f)).text_color(rgb(0xf6f5ff))
+            .child(div().w(px(235.)).h_full().flex_shrink_0().p_5().flex().flex_col().gap_3().bg(rgb(0x151423)).border_r_1().border_color(rgb(0x302b45))
+                .child(div().mt_4().mb_6().flex().flex_col().gap_1()
+                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Player 2 NPC"))
+                    .child(div().text_sm().text_color(rgb(0xaaa7c2)).child("AI teammate for Horizon")))
+                .children([(Page::Companion, "Companion"), (Page::Provider, "AI Provider"), (Page::Voice, "Voice"), (Page::Horizon, "Horizon Setup")].into_iter().enumerate().map(|(index, (target, label))| {
+                    button(("nav", index), label, page == target).on_click(cx.listener(move |this, _, _, cx| { this.page = target; cx.notify(); }))
+                }))
+                .child(div().flex_1())
+                .child(div().text_sm().text_color(rgb(0xaaa7c2)).child("HORIZON  •  DEDICATED SERVER")))
+            .child(div().id("content").flex_1().h_full().overflow_y_scroll().p_6().flex().flex_col().gap_5()
+                .child(div().flex().gap_3().text_sm()
+                    .child(badge(if self.bridge_ok { "App  •  Running" } else { "App  •  Unavailable" }, self.bridge_ok, green))
+                    .child(badge(if state.connected > 0 { "Mod  •  Connected" } else { "Mod  •  Waiting" }, state.connected > 0, green))
+                    .child(badge(if state.ready { "AI Provider  •  Ready" } else { "AI Provider  •  Untested" }, state.ready, green)))
+                .child(div().h(px(1.)).bg(rgb(0x302b45)))
+                .child(div().flex().flex_col().gap_1()
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xc084fc)).child(match page { Page::Companion => "Companion", Page::Provider => "Connection", Page::Voice => "Audio", Page::Horizon => "Setup" }))
+                    .child(div().text_3xl().font_weight(FontWeight::BOLD).child(title))
+                    .child(div().text_sm().text_color(muted).child(subtitle)))
+                .when(page == Page::Companion, |content| content.child(div().flex().gap_5().items_start()
+                    .child(div().flex_1().child(companion_preview(&self.settings.companion_skin, self.companion_name.read(cx).value().to_string())))
+                    .child(div().flex_1().flex().flex_col().gap_4()
+            .child(card().child(section("Companion Name"))
+                .child(Input::new(&self.companion_name))
+                .child(div().flex().gap_2().children([("teal", "Teal"), ("coral", "Coral"), ("violet", "Violet")].into_iter().map(|(skin, label)| {
+                    button(skin, label, self.settings.companion_skin == skin).on_click(cx.listener(move |this, _, _, cx| { this.settings.companion_skin = skin.into(); cx.notify(); }))
+                })))
+                .child(div().text_xs().text_color(muted).child("Saved designs are a desktop preview; in-game customization is not available yet.")))
+                        .child(card().child(section("/companion summon"))
+                            .child(div().text_sm().text_color(muted).child("Summon your AI companion in Horizon after the mod is connected.")))
+                        .child(button("save-companion", "Save changes", true).on_click(cx.listener(|this, _, window, cx| this.save_companion(window, cx)))))))
+                .when(page == Page::Horizon, |content| content
             .child(card().child(section("Horizon Launcher"))
                 .child(Input::new(&self.launcher))
                 .child(div().flex().gap_2()
@@ -363,6 +461,15 @@ impl Render for Panel {
                     button(("instance", index), name.clone(), self.instance.as_ref() == Some(instance))
                         .on_click(cx.listener(move |this, _, _, cx| { this.instance = Some(name.clone()); cx.notify(); }))
                 }))))
+            .child(card().child(section("Connection help"))
+                .child(div().text_sm().text_color(muted).child("Mod waiting means the desktop app has not connected to a modded Horizon client. Launch the matching instance and join a dedicated server with the mod installed on both client and server."))
+                .child(div().text_sm().text_color(muted).child("Supported build: nightly-2026-12-13-7ec3f5b")))
+            .child(card().child(section("In Horizon"))
+                .child("/companion summon")
+                .child("/companion inventory")
+                .child("/companion say Can you give me 10 cobblestone?"))
+                )
+                .when(page == Page::Provider, |content| content
             .child(card().child(section("Conversation provider"))
                 .child(div().flex().gap_2()
                     .child(button("groq", "Groq", self.settings.backend == Backend::Groq).on_click(cx.listener(|this, _, window, cx| this.select_provider(Backend::Groq, window, cx))))
@@ -370,6 +477,8 @@ impl Render for Panel {
                 .child(Input::new(&self.model))
                 .child(Input::new(&self.groq_key))
                 .child(div().text_xs().text_color(muted).child("Groq processes cloud requests. Ollama text runs on this computer.")))
+                )
+                .when(page == Page::Voice, |content| content
             .child(card().child(section("Voice"))
                 .child(div().flex().gap_2().flex_wrap()
                     .child(button("voice", "Push-to-talk", self.settings.voice).on_click(cx.listener(|this, _, _, cx| { this.settings.voice = !this.settings.voice; cx.notify(); })))
@@ -400,13 +509,76 @@ impl Render for Panel {
                             .on_click(cx.listener(move |this, _, _, cx| { this.settings.microphone = Some(name.clone()); cx.notify(); }))
                     })))
                 .child(div().flex().items_center().gap_3().text_sm().child("Push-to-talk key").child(div().w(px(75.)).child(Input::new(&self.keybind)))))
-            .child(card().child(section("In Horizon"))
-                .child("/companion summon")
-                .child("/companion inventory")
-                .child("/companion say Can you give me 10 cobblestone?"))
-            .child(div().flex().items_center().gap_3().child(button("save", "Save and test", true).on_click(cx.listener(|this, _, window, cx| this.save_test(window, cx))))
+                )
+                .when(page != Page::Companion, |content| content.child(button("save", "Save and test", true).on_click(cx.listener(|this, _, window, cx| this.save_test(window, cx)))))
                 .child(div().text_sm().text_color(muted).child(self.status.clone())))
     }
+}
+
+fn companion_preview(skin: &str, name: String) -> Div {
+    let (shirt, arms) = match skin {
+        "coral" => (0xb85d58, 0xd67b70),
+        "violet" => (0x725a9e, 0x967bbb),
+        _ => (0x367978, 0x4a9898),
+    };
+    div()
+        .h(px(475.))
+        .rounded_lg()
+        .border_1()
+        .border_color(rgb(0x625681))
+        .bg(rgb(0x302b50))
+        .p_4()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .self_start()
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(0x24233d))
+                .text_sm()
+                .text_color(rgb(0x8af0ce))
+                .child("●  LIVE PREVIEW"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(94.))
+                        .h(px(92.))
+                        .bg(rgb(0xe5bc94))
+                        .border_t_8()
+                        .border_color(rgb(0x303848))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_4()
+                        .child(div().w(px(11.)).h(px(11.)).bg(rgb(0x22344b)))
+                        .child(div().w(px(11.)).h(px(11.)).bg(rgb(0x22344b))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(div().w(px(32.)).h(px(112.)).bg(rgb(arms)))
+                        .child(div().w(px(94.)).h(px(112.)).bg(rgb(shirt)))
+                        .child(div().w(px(32.)).h(px(112.)).bg(rgb(arms))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(div().w(px(45.)).h(px(95.)).bg(rgb(0x334359)))
+                        .child(div().w(px(45.)).h(px(95.)).bg(rgb(0x334359))),
+                ),
+        )
+        .child(div().text_sm().text_color(rgb(0xdad4f0)).child(name))
 }
 
 fn button(
@@ -422,9 +594,9 @@ fn button(
         .border_1()
         .text_sm()
         .cursor_pointer()
-        .border_color(rgb(if selected { 0x54aee6 } else { 0x35465d }))
-        .bg(rgb(if selected { 0x204467 } else { 0x202d3d }))
-        .hover(|style| style.bg(rgb(0x2b4b6b)))
+        .border_color(rgb(if selected { 0xa855f7 } else { 0x41405b }))
+        .bg(rgb(if selected { 0x493068 } else { 0x211f31 }))
+        .hover(|style| style.bg(rgb(0x554078)))
         .child(title.into())
 }
 
@@ -446,8 +618,8 @@ fn card() -> Div {
         .p_4()
         .rounded_lg()
         .border_1()
-        .border_color(rgb(0x29394c))
-        .bg(rgb(0x182231))
+        .border_color(rgb(0x39344e))
+        .bg(rgb(0x1c1a2b))
 }
 
 fn launcher_path() -> PathBuf {

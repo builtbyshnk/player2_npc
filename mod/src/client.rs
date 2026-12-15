@@ -13,6 +13,7 @@ pub struct Client {
     worker: Option<Link>,
     ready: bool,
     key: Option<String>,
+    name: Option<String>,
     held: bool,
     in_world: bool,
     supported_peer: bool,
@@ -62,6 +63,7 @@ impl Client {
                 Some(ToGame::Settings {
                     ready,
                     push_to_talk,
+                    companion_name,
                 }) => {
                     if self.held {
                         self.send(ToDesktop::VoiceCancel {
@@ -71,8 +73,12 @@ impl Client {
                     }
                     self.ready = ready;
                     self.key = push_to_talk;
+                    self.name = protocol::valid_text(&companion_name, 32).then_some(companion_name);
                     if world {
                         outgoing.push(ClientMessage::Ready { ready });
+                        if let Some(name) = &self.name {
+                            outgoing.push(ClientMessage::SetName { name: name.clone() });
+                        }
                     }
                 }
                 Some(ToGame::Game {
@@ -101,6 +107,9 @@ impl Client {
         }
         if world && !self.in_world {
             outgoing.push(ClientMessage::Ready { ready: self.ready });
+            if let Some(name) = &self.name {
+                outgoing.push(ClientMessage::SetName { name: name.clone() });
+            }
         }
         if !world && self.in_world {
             self.leave();

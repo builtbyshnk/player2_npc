@@ -6,7 +6,7 @@ use player2_npc_protocol::{
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,20 +24,45 @@ pub struct State {
 pub type Shared = Arc<Mutex<State>>;
 
 pub fn start(directory: &Path, shared: Shared) -> io::Result<()> {
-    fs::create_dir_all(directory)?;
-    let endpoint_path = directory.join("endpoint.json");
-    if let Ok(bytes) = fs::read(&endpoint_path)
-        && let Ok(endpoint) = serde_json::from_slice::<Endpoint>(&bytes)
-        && TcpStream::connect_timeout(
-            &(Ipv4Addr::LOCALHOST, endpoint.port).into(),
-            Duration::from_millis(150),
-        )
-        .is_ok()
+    let mut directories = vec![directory.to_path_buf()];
+    if let Some(free) = horizon_free_directory()
+        && free != directory
     {
-        return Err(io::Error::new(
-            io::ErrorKind::AddrInUse,
-            "another companion app is already running",
-        ));
+        directories.push(free);
+    }
+    start_in_directories(&directories, shared)
+}
+
+fn horizon_free_directory() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let config =
+            PathBuf::from(std::env::var_os("HOME")?).join(".local/share/horizon-free/config");
+        config.is_dir().then(|| config.join("horizon-companion"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn start_in_directories(directories: &[PathBuf], shared: Shared) -> io::Result<()> {
+    for directory in directories {
+        fs::create_dir_all(directory)?;
+        let endpoint_path = directory.join("endpoint.json");
+        if let Ok(bytes) = fs::read(&endpoint_path)
+            && let Ok(endpoint) = serde_json::from_slice::<Endpoint>(&bytes)
+            && TcpStream::connect_timeout(
+                &(Ipv4Addr::LOCALHOST, endpoint.port).into(),
+                Duration::from_millis(150),
+            )
+            .is_ok()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "another companion app is already running",
+            ));
+        }
     }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let mut bytes = [0u8; 32];
@@ -48,20 +73,23 @@ pub fn start(directory: &Path, shared: Shared) -> io::Result<()> {
         token: token.clone(),
         version: VERSION,
     };
-    let mut file = OpenOptions::new();
-    file.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        file.mode(0o600);
-    }
-    let temp = directory.join(format!("endpoint.{}.tmp", &token[..16]));
-    let mut db = file.open(&temp)?;
-    db.write_all(&serde_json::to_vec(&endpoint).map_err(io::Error::other)?)?;
-    drop(db);
-    if let Err(error) = fs::rename(&temp, endpoint_path) {
-        let _ = fs::remove_file(temp);
-        return Err(error);
+    for directory in directories {
+        let endpoint_path = directory.join("endpoint.json");
+        let mut file = OpenOptions::new();
+        file.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            file.mode(0o600);
+        }
+        let temp = directory.join(format!("endpoint.{}.tmp", &token[..16]));
+        let mut db = file.open(&temp)?;
+        db.write_all(&serde_json::to_vec(&endpoint).map_err(io::Error::other)?)?;
+        drop(db);
+        if let Err(error) = fs::rename(&temp, endpoint_path) {
+            let _ = fs::remove_file(temp);
+            return Err(error);
+        }
     }
 
     thread::spawn(move || {
@@ -79,6 +107,37 @@ pub fn start(directory: &Path, shared: Shared) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publishes_the_same_private_endpoint_for_both_launchers() {
+        let root = std::env::temp_dir().join(format!("player2-bridge-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = vec![root.join("standard"), root.join("free")];
+        let shared = Arc::new(Mutex::new(State::default()));
+        start_in_directories(&dirs, shared.clone()).unwrap();
+        let first = std::fs::read(dirs[0].join("endpoint.json")).unwrap();
+        let second = std::fs::read(dirs[1].join("endpoint.json")).unwrap();
+        assert_eq!(first, second);
+        let endpoint: Endpoint = serde_json::from_slice(&first).unwrap();
+        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, endpoint.port)).is_ok());
+        assert_eq!(
+            start_in_directories(&dirs, shared).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(dirs[1].join("endpoint.json"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn local_bridge_requires_the_endpoint_token_and_sends_settings() {
@@ -122,7 +181,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             read_frame::<_, ToGame>(&mut client).unwrap(),
-            ToGame::Settings { ready: false, .. }
+            ToGame::Settings { ready: false, companion_name, .. } if companion_name == "Companion"
         ));
         write_frame(
             &mut client,
@@ -216,6 +275,7 @@ fn serve(writer: &mut TcpStream, shared: &Shared) -> io::Result<()> {
                 &ToGame::Settings {
                     ready: state.ready,
                     push_to_talk: state.settings.voice.then_some(state.settings.key.clone()),
+                    companion_name: state.settings.companion_name.clone(),
                 },
             )?;
         }

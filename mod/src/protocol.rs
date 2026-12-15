@@ -16,6 +16,9 @@ pub enum Intent {
     Follow {},
     Stay {},
     Stop {},
+    Inventory {},
+    GiveAll {},
+    Defend {},
     Attack { mob: String },
     Transfer { item: String, count: u16 },
 }
@@ -26,7 +29,12 @@ impl Intent {
             Self::Chat { text } => valid_text(text, MAX_REPLY),
             Self::Attack { mob } => mob.is_empty() || resource_id(mob),
             Self::Transfer { item, count } => resource_id(item) && (1..=MAX_COUNT).contains(count),
-            Self::Follow {} | Self::Stay {} | Self::Stop {} => true,
+            Self::Follow {}
+            | Self::Stay {}
+            | Self::Stop {}
+            | Self::Inventory {}
+            | Self::GiveAll {}
+            | Self::Defend {} => true,
         }
     }
 }
@@ -69,6 +77,7 @@ pub enum ServerMessage {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ClientMessage {
     Ready { ready: bool },
+    SetName { name: String },
     Transcript { text: String },
     Resolve { request: u64, intent: Intent },
     Failed { request: u64 },
@@ -104,6 +113,7 @@ pub enum ToGame {
     Settings {
         ready: bool,
         push_to_talk: Option<String>,
+        companion_name: String,
     },
     Game {
         world: u64,
@@ -168,6 +178,34 @@ pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn companion_name_crosses_the_client_server_protocol() {
+        let mut bytes = Vec::new();
+        write_frame(
+            &mut bytes,
+            &ClientMessage::SetName {
+                name: "Mira".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(read_frame::<_, ClientMessage>(&mut bytes.as_slice()).unwrap(), ClientMessage::SetName { name } if name == "Mira")
+        );
+        assert!(!valid_text("Bad\nName", 32));
+        assert!(!valid_text(&"x".repeat(33), 32));
+    }
+
+    #[test]
+    fn inventory_and_defense_requests_round_trip() {
+        for intent in [Intent::Inventory {}, Intent::GiveAll {}, Intent::Defend {}] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &intent).unwrap();
+            let decoded: Intent = read_frame(&mut bytes.as_slice()).unwrap();
+            assert_eq!(decoded, intent);
+            assert!(decoded.validate());
+        }
+    }
 
     #[test]
     fn frame_round_trip_and_length_limits() {

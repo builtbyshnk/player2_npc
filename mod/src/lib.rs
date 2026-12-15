@@ -197,48 +197,91 @@ impl EntityRenderer for CompanionRenderer {
             return Ok(());
         };
         draw.rotate_about([0.0, 1.0, 0.0], -body.body_rot, [0.0; 3]);
-        let face =
-            Some(CubeFace::new("player2_npc:entity/white").with_uv([0.0, 0.0, 16.0, 16.0]));
-        let cube = |draw: &mut dyn BlockEntityDrawContext, from: [f32; 3], to: [f32; 3], tint| {
+        // Skin UV coordinates are in pixels on a 64×64 image, scaled to the sprite's 16 units.
+        let cube = |draw: &mut dyn BlockEntityDrawContext,
+                    from: [f32; 3],
+                    to: [f32; 3],
+                    u: f32,
+                    v: f32,
+                    w: f32,
+                    h: f32,
+                    d: f32| {
+            let face = |x0, y0, x1, y1| {
+                Some(CubeFace::new("player2_npc:entity/skin").with_uv([
+                    x0 / 4.0,
+                    y0 / 4.0,
+                    x1 / 4.0,
+                    y1 / 4.0,
+                ]))
+            };
             draw.cube(
-                from.map(|v| v * 16.0),
-                to.map(|v| v * 16.0),
-                [face; 6],
-                tint,
-            )
+                from.map(|x| x * 16.0),
+                to.map(|x| x * 16.0),
+                [
+                    face(u + d + w, v, u + d + w + w, v + d),
+                    face(u + d, v, u + d + w, v + d),
+                    face(u + d + w + d, v + d, u + d + w + d + w, v + d + h),
+                    face(u + d, v + d, u + d + w, v + d + h),
+                    face(u, v + d, u + d, v + d + h),
+                    face(u + d + w, v + d, u + d + w + d, v + d + h),
+                ],
+                0xffffff,
+            );
         };
         let walk = (body.walk_animation_pos * 0.6662).cos() * body.walk_animation_speed * 40.0;
-        for (x, angle) in [(-0.125, walk), (0.125, -walk)] {
+        for (x, angle, u, v) in [(-0.125, walk, 0.0, 16.0), (0.125, -walk, 16.0, 48.0)] {
             draw.push();
             draw.rotate_about([1.0, 0.0, 0.0], angle, [x, 0.75, 0.0]);
             cube(
                 draw,
                 [x - 0.125, 0.0, -0.125],
                 [x + 0.125, 0.75, 0.125],
-                0x334359,
+                u,
+                v,
+                4.0,
+                12.0,
+                4.0,
             );
             draw.pop();
         }
-        cube(draw, [-0.25, 0.75, -0.125], [0.25, 1.48, 0.125], 0x367978);
-        for (x, angle) in [(-0.36, -walk), (0.36, walk)] {
+        cube(
+            draw,
+            [-0.25, 0.75, -0.125],
+            [0.25, 1.5, 0.125],
+            16.0,
+            16.0,
+            8.0,
+            12.0,
+            4.0,
+        );
+        for (x, angle, u, v) in [(-0.375, -walk, 40.0, 16.0), (0.375, walk, 32.0, 48.0)] {
             draw.push();
-            draw.rotate_about([1.0, 0.0, 0.0], angle, [x, 1.39, 0.0]);
+            draw.rotate_about([1.0, 0.0, 0.0], angle, [x, 1.375, 0.0]);
             cube(
                 draw,
-                [x - 0.11, 0.88, -0.11],
-                [x + 0.11, 1.47, 0.11],
-                0x4A9898,
+                [x - 0.125, 0.75, -0.125],
+                [x + 0.125, 1.5, 0.125],
+                u,
+                v,
+                4.0,
+                12.0,
+                4.0,
             );
             draw.pop();
         }
         draw.push();
-        draw.rotate_about([0.0, 1.0, 0.0], -body.y_rot, [0.0, 1.48, 0.0]);
-        draw.rotate_about([1.0, 0.0, 0.0], body.x_rot, [0.0, 1.48, 0.0]);
-        cube(draw, [-0.24, 1.48, -0.24], [0.24, 1.96, 0.24], 0xE5BC94);
-        cube(draw, [-0.247, 1.83, -0.247], [0.247, 1.97, 0.247], 0x303848);
-        for x in [-0.13, 0.07] {
-            cube(draw, [x, 1.67, 0.239], [x + 0.06, 1.72, 0.248], 0x22344B);
-        }
+        draw.rotate_about([0.0, 1.0, 0.0], -body.y_rot, [0.0, 1.5, 0.0]);
+        draw.rotate_about([1.0, 0.0, 0.0], body.x_rot, [0.0, 1.5, 0.0]);
+        cube(
+            draw,
+            [-0.25, 1.5, -0.25],
+            [0.25, 2.0, 0.25],
+            0.0,
+            0.0,
+            8.0,
+            8.0,
+            8.0,
+        );
         draw.pop();
         Ok(())
     }
