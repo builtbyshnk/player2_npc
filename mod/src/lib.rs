@@ -100,7 +100,7 @@ impl Hooks for CompanionMod {
         _: &mut dyn ServerHost,
         event: &mut PlayerChangedDimensionEvent<'_>,
     ) {
-        server::dismiss(event.player);
+        server::change_dimension(event.player);
     }
 
     fn player_died(&self, _: &mut dyn ServerHost, event: &mut PlayerDiedEvent<'_>) {

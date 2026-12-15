@@ -10,6 +10,11 @@ const RANGE: f64 = 16.0;
 const ROWS: u8 = 3;
 const SLOTS: usize = ROWS as usize * 9;
 const DEADLINE: Duration = Duration::from_secs(22);
+const FOLLOW_REPATH_TICKS: u8 = 10;
+const CATCH_UP_DISTANCE: f64 = 32.0;
+const STUCK_DISTANCE: f64 = 8.0;
+const STUCK_CHECKS: u8 = 10;
+const CATCH_UP_COOLDOWN: u8 = 20;
 
 static OWNER: AttachmentType<bool> = AttachmentType {
     namespace: NAMESPACE,
@@ -62,6 +67,8 @@ struct Session {
     last_prompt: Option<Instant>,
     name: Option<String>,
     name_dirty: bool,
+    travel: Option<Order>,
+    travel_retry: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -73,6 +80,10 @@ struct Body {
     open_inventory: bool,
     repath: u8,
     pickup_tick: u8,
+    last_follow_pos: Option<[f64; 3]>,
+    stuck_checks: u8,
+    catch_up_cooldown: u8,
+    missing_ticks: u8,
     configured: bool,
 }
 
@@ -253,6 +264,19 @@ pub fn command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>) ->
 }
 
 fn summon(host: &mut dyn ServerHost, player: PlayerRef) -> Result<&'static str, &'static str> {
+    let position = player
+        .entity()
+        .position(host)
+        .ok_or("Your position is unavailable.")?;
+    summon_at(host, player, position, Order::Follow)
+}
+
+fn summon_at(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    position: [f64; 3],
+    order: Order,
+) -> Result<&'static str, &'static str> {
     let owner = player.uuid();
     if !OWNER
         .get_existing(host, Holder::Player(owner))
@@ -265,10 +289,6 @@ fn summon(host: &mut dyn ServerHost, player: PlayerRef) -> Result<&'static str, 
         return Err("Your companion is already here.");
     }
     let level = player.level(host).ok_or("Your world is unavailable.")?;
-    let position = player
-        .entity()
-        .position(host)
-        .ok_or("Your position is unavailable.")?;
     let entity = level
         .spawn_mob(host, KIND, position, SpawnReason::Command)
         .ok_or("Could not summon here. Move to an open area.")?;
@@ -276,14 +296,22 @@ fn summon(host: &mut dyn ServerHost, player: PlayerRef) -> Result<&'static str, 
         entity.discard(host);
         return Err("Could not save your companion assignment.");
     }
-    STATE.lock().unwrap().players.entry(owner).or_default().body = Some(Body {
+    let mut state = STATE.lock().unwrap();
+    let session = state.players.entry(owner).or_default();
+    session.travel = None;
+    session.travel_retry = None;
+    session.body = Some(Body {
         entity,
         level,
-        order: Order::Follow,
+        order,
         menu: None,
         open_inventory: false,
         repath: 0,
         pickup_tick: 0,
+        last_follow_pos: None,
+        stuck_checks: 0,
+        catch_up_cooldown: 0,
+        missing_ticks: 0,
         configured: false,
     });
     Ok("Companion summoned and following you. Use /companion say to talk.")
@@ -309,6 +337,7 @@ fn configure(host: &mut dyn ServerHost, player: PlayerRef, mob: MobRef) {
     }
     mob.set_can_pick_up_loot(host, false);
     mob.set_target(host, None);
+    mob.add_goal(host, 0, &GoalSpec::Float);
     mob.add_goal(
         host,
         1,
@@ -325,7 +354,31 @@ pub fn dismiss(owner: u128) {
     if let Some(session) = state.players.get_mut(&owner) {
         session.pending = None;
         session.input = None;
+        session.travel = None;
+        session.travel_retry = None;
         if let Some(body) = session.body.take() {
+            state.removal.push((owner, body));
+        }
+    }
+}
+
+fn travel_order(order: Order) -> Option<Order> {
+    match order {
+        Order::Follow | Order::Defend => Some(order),
+        Order::Attack(..) => Some(Order::Follow),
+        Order::Stay => None,
+    }
+}
+
+/// Follow the owner across dimensions without reusing a stale entity handle.
+pub fn change_dimension(owner: u128) {
+    let mut state = STATE.lock().unwrap();
+    if let Some(session) = state.players.get_mut(&owner) {
+        session.pending = None;
+        session.input = None;
+        if let Some(body) = session.body.take() {
+            session.travel = travel_order(body.order);
+            session.travel_retry = None;
             state.removal.push((owner, body));
         }
     }
@@ -627,6 +680,168 @@ fn near(host: &dyn ServerHost, player: PlayerRef, entity: EntityRef, distance: f
         })
 }
 
+fn squared_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a.into_iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum()
+}
+
+fn hazardous_block(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:lava"
+            | "minecraft:fire"
+            | "minecraft:soul_fire"
+            | "minecraft:magma_block"
+            | "minecraft:cactus"
+            | "minecraft:campfire"
+            | "minecraft:soul_campfire"
+            | "minecraft:powder_snow"
+            | "minecraft:sweet_berry_bush"
+            | "minecraft:wither_rose"
+            | "minecraft:pointed_dripstone"
+    )
+}
+
+/// Find loaded, dry, supported space; never place the companion inside a block or in mid-air.
+fn safe_catch_up_position(
+    host: &dyn ServerHost,
+    level: LevelRef,
+    owner: [f64; 3],
+) -> Option<[f64; 3]> {
+    let [x, y, z] = owner.map(|v| v.floor() as i32);
+    let [min_x, min_z, max_x, max_z] = level.world_border(host)?;
+    for radius in 2i32..=4 {
+        for dy in [0, 1, -1, 2, -2] {
+            for dx in -radius..=radius {
+                for dz in -radius..=radius {
+                    if dx.abs().max(dz.abs()) != radius {
+                        continue;
+                    }
+                    let feet = [x + dx, y + dy, z + dz];
+                    let floor = [feet[0], feet[1] - 1, feet[2]];
+                    let head = [feet[0], feet[1] + 1, feet[2]];
+                    if [floor, feet, head]
+                        .into_iter()
+                        .any(|p| !level.is_loaded(host, p))
+                    {
+                        continue;
+                    }
+                    if [floor, feet, head].into_iter().any(|p| {
+                        level
+                            .block_state(host, p)
+                            .is_none_or(|state| hazardous_block(&state.block().id(host)))
+                    }) {
+                        continue;
+                    }
+                    if [feet, head].into_iter().any(|p| {
+                        level
+                            .fluid_state(host, p)
+                            .is_none_or(|fluid| !fluid.is_empty())
+                    }) {
+                        continue;
+                    }
+                    let px = f64::from(feet[0]) + 0.5;
+                    let py = f64::from(feet[1]);
+                    let pz = f64::from(feet[2]) + 0.5;
+                    let body = [px - 0.3, py, pz - 0.3, px + 0.3, py + 1.95, pz + 0.3];
+                    if body[0] < min_x || body[2] < min_z || body[3] > max_x || body[5] > max_z {
+                        continue;
+                    }
+                    let ground = [px - 0.25, py - 0.08, pz - 0.25, px + 0.25, py, pz + 0.25];
+                    if level.has_collisions(host, body) == Some(false)
+                        && level.has_collisions(host, ground) == Some(true)
+                        && level
+                            .entities_in(
+                                host,
+                                [body[0], body[1], body[2]],
+                                [body[3], body[4], body[5]],
+                            )
+                            .is_some_and(|entities| {
+                                entities
+                                    .into_iter()
+                                    .all(|entity| host.living(entity).is_none())
+                            })
+                    {
+                        return Some([px, py, pz]);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn recovery_check(
+    distance: f64,
+    previous: Option<[f64; 3]>,
+    current: [f64; 3],
+    stuck_checks: u8,
+    cooldown: u8,
+) -> (u8, u8, bool) {
+    let moved = previous.is_none_or(|last| squared_distance(last, current) >= 0.16);
+    let stuck = if distance > STUCK_DISTANCE * STUCK_DISTANCE && !moved {
+        stuck_checks.saturating_add(1)
+    } else {
+        0
+    };
+    let remaining = cooldown.saturating_sub(1);
+    (
+        stuck,
+        remaining,
+        remaining == 0
+            && (distance > CATCH_UP_DISTANCE * CATCH_UP_DISTANCE || stuck >= STUCK_CHECKS),
+    )
+}
+
+fn follow_owner(host: &mut dyn ServerHost, player: PlayerRef, mob: MobRef, body: Body) {
+    if body.repath != 0 {
+        change_body(player.uuid(), |body| body.repath -= 1);
+        return;
+    }
+    let Some((owner_pos, mob_pos)) = player
+        .entity()
+        .position(host)
+        .zip(body.entity.position(host))
+    else {
+        return;
+    };
+    let distance = squared_distance(owner_pos, mob_pos);
+    let (stuck, cooldown, attempted) = recovery_check(
+        distance,
+        body.last_follow_pos,
+        mob_pos,
+        body.stuck_checks,
+        body.catch_up_cooldown,
+    );
+    let mut teleported = false;
+    if attempted && let Some(destination) = safe_catch_up_position(host, body.level, owner_pos) {
+        mob.stop(host);
+        if body.entity.teleport_to(host, destination, None) {
+            body.entity.set_velocity(host, [0.0; 3]);
+            body.entity.reset_fall_distance(host);
+            teleported = true;
+        }
+    }
+    if !teleported {
+        if distance <= 2.5f64.powi(2) {
+            mob.stop(host);
+        } else {
+            mob.move_to(host, owner_pos, 1.15);
+        }
+    }
+    change_body(player.uuid(), |body| {
+        body.repath = FOLLOW_REPATH_TICKS - 1;
+        body.last_follow_pos = (!teleported).then_some(mob_pos);
+        body.stuck_checks = if teleported { 0 } else { stuck };
+        body.catch_up_cooldown = if teleported {
+            CATCH_UP_COOLDOWN
+        } else if attempted {
+            CATCH_UP_COOLDOWN / 2
+        } else {
+            cooldown
+        };
+    });
+}
+
 fn stop_order(host: &mut dyn ServerHost, player: PlayerRef) {
     let owner = player.uuid();
     if let Some(session) = STATE.lock().unwrap().players.get_mut(&owner) {
@@ -648,6 +863,8 @@ fn set_order(host: &mut dyn ServerHost, owner: u128, order: Order) {
     change_body(owner, |body| {
         body.order = order;
         body.repath = 0;
+        body.last_follow_pos = None;
+        body.stuck_checks = 0;
     });
 }
 
@@ -811,6 +1028,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn catch_up_waits_for_stuck_or_distance_and_respects_cooldown() {
+        let start = [0.0, 64.0, 0.0];
+        assert!(!recovery_check(16.0, Some(start), start, 20, 0).2);
+        assert!(!recovery_check(100.0, Some(start), [1.0, 64.0, 0.0], 9, 0).2);
+        assert!(recovery_check(100.0, Some(start), start, 9, 0).2);
+        assert!(recovery_check(33.0 * 33.0, None, start, 0, 0).2);
+        assert!(!recovery_check(33.0 * 33.0, None, start, 0, 2).2);
+    }
+
+    #[test]
+    fn dimension_travel_preserves_follow_and_defend_but_respects_stay() {
+        assert!(matches!(travel_order(Order::Follow), Some(Order::Follow)));
+        assert!(matches!(travel_order(Order::Defend), Some(Order::Defend)));
+        assert!(travel_order(Order::Stay).is_none());
+    }
+
+    #[test]
+    fn dangerous_landing_blocks_are_rejected() {
+        for block in [
+            "minecraft:lava",
+            "minecraft:cactus",
+            "minecraft:magma_block",
+            "minecraft:powder_snow",
+        ] {
+            assert!(hazardous_block(block));
+        }
+        assert!(!hazardous_block("minecraft:stone"));
+    }
+
+    #[test]
     fn stale_and_duplicate_provider_results_cannot_be_applied() {
         let mut session = Session {
             pending: Some(Pending {
@@ -864,6 +1111,45 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
             .collect();
         (cleanup, owners)
     };
+    let travelling: Vec<_> = {
+        let state = STATE.lock().unwrap();
+        let now = Instant::now();
+        state
+            .players
+            .iter()
+            .filter_map(|(&owner, session)| {
+                let order = session.travel?;
+                if session.body.is_some() || session.travel_retry.is_some_and(|next| next > now) {
+                    return None;
+                }
+                Some((owner, order))
+            })
+            .collect()
+    };
+    for (owner, order) in travelling {
+        let Some(player) = host
+            .player(owner)
+            .filter(|player| player.level(host) == Some(level))
+        else {
+            continue;
+        };
+        if let Some(session) = STATE.lock().unwrap().players.get_mut(&owner) {
+            session.travel_retry = Some(Instant::now() + Duration::from_secs(1));
+        }
+        let Some(position) = player
+            .entity()
+            .position(host)
+            .and_then(|pos| safe_catch_up_position(host, level, pos))
+        else {
+            continue;
+        };
+        if summon_at(host, player, position, order).is_ok() {
+            if let Some(session) = STATE.lock().unwrap().players.get_mut(&owner) {
+                session.travel = None;
+                session.travel_retry = None;
+            }
+        }
+    }
     for (owner, body) in cleanup {
         if let Some(window) = body.menu
             && host.menu(owner, window).is_some()
@@ -880,13 +1166,40 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
             dismiss(owner);
             continue;
         };
-        let Some(mob) = host
-            .mob(current.entity)
-            .filter(|mob| mob.living().alive(host) == Some(true))
-        else {
-            dismiss(owner);
+        let Some(mob) = host.mob(current.entity) else {
+            if matches!(current.order, Order::Follow | Order::Defend) && current.missing_ticks >= 40
+            {
+                let mut state = STATE.lock().unwrap();
+                if let Some(session) = state.players.get_mut(&owner)
+                    && let Some(body) = session.body.take()
+                {
+                    session.travel = Some(body.order);
+                    session.travel_retry = None;
+                    session.pending = None;
+                    session.input = None;
+                    state.removal.push((owner, body));
+                }
+            } else {
+                change_body(owner, |body| {
+                    body.missing_ticks = body.missing_ticks.saturating_add(1)
+                });
+            }
             continue;
         };
+        match mob.living().alive(host) {
+            Some(true) => {
+                if current.missing_ticks != 0 {
+                    change_body(owner, |body| body.missing_ticks = 0);
+                }
+            }
+            Some(false) => {
+                dismiss(owner);
+                continue;
+            }
+            None => {
+                continue;
+            }
+        }
         if !current.configured {
             configure(host, player, mob);
         }
@@ -969,31 +1282,12 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
                     if let Some(victim) = host.living(target.entity) {
                         mob.set_target(host, Some(victim));
                     }
-                } else if near(host, player, next.entity, 2.5) {
-                    mob.stop(host);
-                } else if next.repath == 0 {
-                    if let Some(position) = player.entity().position(host) {
-                        mob.move_to(host, position, 1.15);
-                    }
-                    change_body(owner, |body| body.repath = 9);
                 } else {
-                    change_body(owner, |body| body.repath -= 1);
+                    mob.set_target(host, None);
+                    follow_owner(host, player, mob, next);
                 }
             }
-            Order::Follow => {
-                if next.repath == 0 {
-                    if near(host, player, next.entity, 2.5) {
-                        mob.stop(host);
-                    } else if near(host, player, next.entity, 48.0)
-                        && let Some(position) = player.entity().position(host)
-                    {
-                        mob.move_to(host, position, 1.15);
-                    }
-                    change_body(owner, |body| body.repath = 9);
-                } else {
-                    change_body(owner, |body| body.repath -= 1);
-                }
-            }
+            Order::Follow => follow_owner(host, player, mob, next),
             Order::Attack(target, expires) => {
                 let target_alive =
                     host.living(target).and_then(|living| living.alive(host)) == Some(true);
