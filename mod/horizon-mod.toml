@@ -9,6 +9,7 @@ homepage = "https://github.com/builtbyshnk/player2_npc"
 issues = "https://github.com/builtbyshnk/player2_npc/issues"
 api = "0.2"
 side = "server"
+capabilities = []
 
 [native]
 game = "26.3"
