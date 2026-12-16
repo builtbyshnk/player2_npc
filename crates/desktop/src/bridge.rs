@@ -457,6 +457,7 @@ fn serve(writer: &mut TcpStream, shared: &Shared) -> io::Result<()> {
 }
 
 pub enum ServerAuth {
+    Player(String),
     Link(String),
     Token(String),
 }
@@ -524,6 +525,10 @@ pub fn connect_to_server(
     let _ = writer.set_read_timeout(Some(Duration::from_secs(6)));
     let _ = writer.set_write_timeout(Some(Duration::from_secs(6)));
     let hello = match auth {
+        ServerAuth::Player(player) => ClientMessage::AuthPlayer {
+            version: VERSION,
+            player,
+        },
         ServerAuth::Link(code) => ClientMessage::Link {
             version: VERSION,
             code,

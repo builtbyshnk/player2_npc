@@ -17,6 +17,7 @@ const CODE_TTL: Duration = Duration::from_secs(120);
 struct BridgeState {
     codes: HashMap<String, (u128, String, Instant)>,
     tokens: HashMap<String, (u128, String)>,
+    players_by_name: HashMap<String, (u128, String)>,
     connections: HashMap<u128, (u64, mpsc::Sender<ServerMessage>)>,
 }
 
@@ -25,9 +26,48 @@ impl Default for BridgeState {
         Self {
             codes: HashMap::new(),
             tokens: HashMap::new(),
+            players_by_name: HashMap::new(),
             connections: HashMap::new(),
         }
     }
+}
+
+pub fn is_allowed_player(name: &str) -> bool {
+    let Ok(raw) = std::env::var("PLAYER2_ALLOWED_PLAYERS") else {
+        return true;
+    };
+    let entries: Vec<_> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    if entries.is_empty() {
+        return true;
+    }
+    let target = name.trim();
+    entries
+        .iter()
+        .any(|entry| entry.eq_ignore_ascii_case(target))
+}
+
+pub fn register_player(uuid: u128, name: String) {
+    let key = name.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    BRIDGE
+        .lock()
+        .unwrap()
+        .players_by_name
+        .insert(key, (uuid, name));
+}
+
+pub fn unregister_player(uuid: u128) {
+    BRIDGE
+        .lock()
+        .unwrap()
+        .players_by_name
+        .retain(|_, (owner, _)| *owner != uuid);
 }
 
 static BRIDGE: LazyLock<Mutex<BridgeState>> = LazyLock::new(|| Mutex::new(BridgeState::default()));
@@ -99,6 +139,58 @@ fn handle_client(mut stream: TcpStream) {
         return;
     };
     let (uuid, reply) = match hello {
+        ClientMessage::AuthPlayer { version, player } => {
+            if version != VERSION {
+                let _ = write_frame(
+                    &mut stream,
+                    &ServerMessage::AuthError {
+                        message: "Protocol version mismatch. Update Player 2 NPC.".into(),
+                    },
+                );
+                return;
+            }
+            let key = player.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                let _ = write_frame(
+                    &mut stream,
+                    &ServerMessage::AuthError {
+                        message: "Enter your Minecraft username first.".into(),
+                    },
+                );
+                return;
+            }
+            if !is_allowed_player(&player) {
+                let _ = write_frame(
+                    &mut stream,
+                    &ServerMessage::AuthError {
+                        message: "Player 2 NPC is not enabled for your account.".into(),
+                    },
+                );
+                return;
+            }
+            let mut bridge = BRIDGE.lock().unwrap();
+            let Some((uuid, canonical)) = bridge.players_by_name.get(&key).cloned() else {
+                let _ = write_frame(
+                    &mut stream,
+                    &ServerMessage::AuthError {
+                        message: format!("Join the server as {player} first, then click Connect."),
+                    },
+                );
+                return;
+            };
+            let token = generate_token();
+            bridge.tokens.retain(|_, (owner, _)| *owner != uuid);
+            bridge
+                .tokens
+                .insert(token.clone(), (uuid, canonical.clone()));
+            (
+                uuid,
+                ServerMessage::Linked {
+                    token,
+                    player: canonical,
+                },
+            )
+        }
         ClientMessage::Link { version, code } => {
             if version != VERSION {
                 let _ = write_frame(

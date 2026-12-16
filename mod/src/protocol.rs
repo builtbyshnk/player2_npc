@@ -79,6 +79,7 @@ pub enum ServerMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ClientMessage {
+    AuthPlayer { version: u8, player: String },
     Link { version: u8, code: String },
     Auth { version: u8, token: String },
     Ready { ready: bool },

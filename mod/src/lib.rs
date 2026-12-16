@@ -47,6 +47,10 @@ impl Hooks for CompanionMod {
         }
     }
 
+    fn player_logged_in(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedInEvent<'_>) {
+        server::login(host, event.player);
+    }
+
     fn player_logged_out(&self, _: &mut dyn ServerHost, event: &mut PlayerLoggedOutEvent<'_>) {
         server::logout(event.player);
     }

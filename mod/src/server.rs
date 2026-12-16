@@ -239,6 +239,18 @@ pub fn command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>) ->
     let CommandSource::Player { player, .. } = *event.source else {
         return Flow::Cancel;
     };
+    let player_name = player.name(host).unwrap_or_default();
+    if !player_name.is_empty() {
+        crate::bridge_server::register_player(player.uuid(), player_name.clone());
+    }
+    if !crate::bridge_server::is_allowed_player(&player_name) {
+        tell(
+            host,
+            player,
+            "Player 2 NPC is not enabled for your account.",
+        );
+        return Flow::Cancel;
+    }
     let outcome = match sub.as_str() {
         "summon" => summon(host, player),
         "dismiss" => {
@@ -408,7 +420,16 @@ pub fn change_dimension(owner: u128) {
     }
 }
 
+pub fn login(host: &mut dyn ServerHost, uuid: u128) {
+    if let Some(player) = host.player(uuid)
+        && let Some(name) = player.name(host)
+    {
+        crate::bridge_server::register_player(uuid, name);
+    }
+}
+
 pub fn logout(owner: u128) {
+    crate::bridge_server::unregister_player(owner);
     dismiss(owner);
     STATE.lock().unwrap().players.remove(&owner);
 }

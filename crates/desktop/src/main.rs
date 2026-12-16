@@ -197,7 +197,9 @@ impl Panel {
                     .default_value(settings.server_addr.clone())
             }),
             link_code: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("6-letter code from /companion link")
+                InputState::new(window, cx)
+                    .placeholder("Your Minecraft username (e.g. mimikyu)")
+                    .default_value(settings.player_name.clone().unwrap_or_default())
             }),
             launcher: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -572,13 +574,13 @@ impl Panel {
             cx.notify();
             return;
         }
-        let code = self.link_code.read(cx).value().trim().to_string();
-        let auth = if !code.is_empty() {
-            ServerAuth::Link(code)
+        let username = self.link_code.read(cx).value().trim().to_string();
+        let auth = if !username.is_empty() {
+            ServerAuth::Player(username)
         } else if let Some(token) = &self.settings.server_token {
             ServerAuth::Token(token.clone())
         } else {
-            self.status = "Run /companion link in-game and enter the 6-letter code.".into();
+            self.status = "Enter your Minecraft username (e.g. mimikyu).".into();
             cx.notify();
             return;
         };
@@ -887,7 +889,7 @@ impl Panel {
                 div()
                     .text_xs()
                     .text_color(muted)
-                    .child("Friends join with vanilla Official or Free Horizon (no client mod). Type /companion link in-game once to get your 6-letter code."),
+                    .child("Friends join with vanilla Official or Free Horizon (no client mod). Enter the server address and your Minecraft username, then click Connect."),
             )
     }
 
@@ -1037,8 +1039,7 @@ impl Render for Panel {
                     .child(self.render_provider_card(cx))
                     .child(self.render_server_card(&state, cx))
                     .child(card().child(section("3. Talk & Play in Horizon"))
-                        .child(div().text_sm().text_color(muted).child("Join your server in Official or Free Horizon (no mod needed on your client), run /companion summon, and click 'Click to Talk' above (or hold your Push-to-Talk key on Windows)."))
-                        .child("/companion link")
+                        .child(div().text_sm().text_color(muted).child("Join your server in Official or Free Horizon (no mod needed on your client), click Connect above, run /companion summon, and click 'Click to Talk' (or hold your Push-to-Talk key on Windows)."))
                         .child("/companion summon")))
                 .when(page == Page::Companion, |content| content.child(div().flex().gap_5().items_start()
                     .child(div().flex_1().child(companion_preview(&self.settings.companion_skin, self.companion_name.read(cx).value().to_string())))
