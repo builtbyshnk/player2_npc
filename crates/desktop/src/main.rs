@@ -9,7 +9,13 @@ mod horizon;
 mod provider;
 
 use bridge::{ServerAuth, ServerEvent, Shared, State, VoiceCommand, connect_to_server};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{
+    ActiveTheme as _, Root, Sizable as _, Theme, ThemeMode, TitleBar, h_flex, v_flex,
+};
 use gpui_kit::{prelude::*, *};
 use horizon::{
     DetectedLauncher, HORIZON_BUILD, HorizonInstance, MOD_URL, default_launcher_path,
@@ -48,6 +54,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
             cx.text_system()
                 .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
                     "../assets/Lexend.ttf"
@@ -57,19 +64,16 @@ fn main() {
             let active_voice_tx: Arc<Mutex<Option<mpsc::Sender<VoiceCommand>>>> =
                 Arc::new(Mutex::new(None));
             let panel_voice_tx = active_voice_tx.clone();
-            let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
+            let bounds = Bounds::centered(None, size(px(1120.), px(760.)), cx);
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Player 2 NPC".into()),
-                        ..Default::default()
-                    }),
+                    titlebar: Some(TitleBar::title_bar_options()),
                     ..Default::default()
                 },
                 cx,
                 move |window, cx| {
-                    cx.new(|cx| {
+                    let panel = cx.new(|cx| {
                         let mut panel = Panel::new(
                             window,
                             cx,
@@ -82,7 +86,8 @@ fn main() {
                             panel.test_provider(cx);
                         }
                         panel
-                    })
+                    });
+                    cx.new(|cx| Root::new(panel, window, cx))
                 },
             )
             .detach_and_log_err(cx);
@@ -650,13 +655,13 @@ impl Panel {
         let ollama_has_model = self.ollama_models.iter().any(|m| {
             m == current_model.trim() || m.starts_with(&format!("{}:", current_model.trim()))
         });
-        let mut box_card = card()
+        let mut box_card = card(cx)
             .child(
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xd0e5f7))
-                    .child("1. AI Provider (Groq API Key or Local Ollama)"),
+                    .text_color(cx.theme().foreground)
+                    .child("AI Provider (Groq API Key or Local Ollama)"),
             )
             .child(
                 div()
@@ -851,26 +856,28 @@ impl Panel {
             "Not connected".into()
         };
 
-        card()
+        card(cx)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
+                    .flex_wrap()
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xd0e5f7))
-                            .child("2. Connect to Server (No Client Mod Needed)"),
+                            .text_color(cx.theme().foreground)
+                            .child("Server Connection (No Client Mod Needed)"),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(if connected { 0x86d8a8 } else { 0xfbbf24 }))
-                            .child(link_label),
-                    ),
+                    .child(if connected {
+                        Tag::success().small().child(link_label)
+                    } else if self.server_connecting {
+                        Tag::warning().small().child(link_label)
+                    } else {
+                        Tag::secondary().small().child(link_label)
+                    }),
             )
             .child(Input::new(&self.server_addr))
             .child(Input::new(&self.link_code))
@@ -931,12 +938,12 @@ impl Panel {
         let muted = rgb(0x9aacc0);
         let current_launcher = self.launcher.read(cx).value().trim().to_string();
 
-        card()
+        card(cx)
             .child(
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xd0e5f7))
+                    .text_color(cx.theme().foreground)
                     .child("Horizon Launcher (Optional)"),
             )
             .when(!self.launchers.is_empty(), |c| {
@@ -971,13 +978,13 @@ impl Panel {
 impl Render for Panel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.shared.lock().unwrap().clone();
-        let green = 0x86d8a8;
-        let muted = rgb(0x9aacc0);
-        let section = |title: &'static str| {
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let section = |title: &'static str, cx: &App| {
             div()
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0xd0e5f7))
+                .text_color(cx.theme().foreground)
                 .child(title)
         };
         let page = self.page;
@@ -996,100 +1003,348 @@ impl Render for Panel {
             ),
         };
         let ptt_key = self.keybind.read(cx).value().trim().to_ascii_uppercase();
-        div().id("app").font_family("Lexend").size_full().flex().bg(rgb(0x11111f)).text_color(rgb(0xf6f5ff))
-            .child(div().w(px(220.)).h_full().flex_shrink_0().p_5().flex().flex_col().gap_3().bg(rgb(0x151423)).border_r_1().border_color(rgb(0x302b45))
-                .child(div().mt_4().mb_6().flex().flex_col().gap_1()
-                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Player 2 NPC"))
-                    .child(div().text_sm().text_color(rgb(0xaaa7c2)).child("AI teammate for Horizon")))
-                .children([
-                    (Page::Home, "Play"),
-                    (Page::Companion, "Companion"),
-                    (Page::Settings, "Settings"),
-                ].into_iter().enumerate().map(|(index, (target, label))| {
-                    button(("nav", index), label, page == target).on_click(cx.listener(move |this, _, _, cx| { this.page = target; cx.notify(); }))
-                }))
-                .child(div().flex_1())
-                .child(div().text_xs().text_color(rgb(0xaaa7c2)).child("NO CLIENT MOD NEEDED")))
-            .child(div().id("content").flex_1().h_full().overflow_y_scroll().p_6().flex().flex_col().gap_4()
-                .child(div().flex().gap_2().text_xs().flex_wrap()
-                    .child(badge(if state.ready { "AI  •  Ready" } else { "AI  •  Needs Setup" }, state.ready, green))
-                    .child(badge(if state.connected > 0 { "Server  •  Connected" } else { "Server  •  Offline" }, state.connected > 0, green))
-                    .child(badge(if self.talking { "Voice  •  Listening…" } else if self.settings.voice { "Voice  •  Ready" } else { "Voice  •  Click to Talk" }, self.talking || self.settings.voice, green)))
-                .child(div().px_3().py_2().rounded_md().bg(rgb(0x1b2436)).border_1().border_color(rgb(0x2c3b57)).text_sm().text_color(rgb(0xd0e5f7)).child(format!("Live Status: {}", self.status)))
-                .child(div().flex().flex_col().gap_1()
-                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child(title))
-                    .child(div().text_sm().text_color(muted).child(subtitle)))
-                .when(page == Page::Home, |content| {
-                    if state.connected > 0 {
-                        content
-                            .child(self.render_server_card(&state, cx))
-                            .child(card().child(section("Quick Voice Tips"))
-                                .child(div().text_sm().text_color(muted).child(format!("Hold '{ptt_key}' in-game or use 'Click to Talk' above. Try saying: \"Follow me\", \"Defend me\", \"Give me 10 cobblestone\", or \"What are you carrying?\""))))
-                            .child(self.render_provider_card(cx))
-                    } else {
-                        content
-                            .child(self.render_provider_card(cx))
-                            .child(self.render_server_card(&state, cx))
-                    }
-                })
-                .when(page == Page::Companion, |content| content.child(div().flex().gap_5().items_start()
-                    .child(div().flex_1().child(companion_preview(&self.settings.companion_skin, self.companion_name.read(cx).value().to_string())))
-                    .child(div().flex_1().flex().flex_col().gap_4()
-                        .child(card().child(section("Companion Name & Preview"))
-                            .child(Input::new(&self.companion_name))
-                            .child(div().flex().gap_2().children([("teal", "Teal"), ("coral", "Coral"), ("violet", "Violet")].into_iter().map(|(skin, label)| {
-                                button(skin, label, self.settings.companion_skin == skin).on_click(cx.listener(move |this, _, _, cx| { this.settings.companion_skin = skin.into(); cx.notify(); }))
-                            })))
-                            .child(div().text_xs().text_color(muted).child("Click Save changes to update your companion's name live in-game.")))
-                        .child(button("save-companion", "Save changes", true).on_click(cx.listener(|this, _, window, cx| this.save_companion(window, cx)))))))
-                .when(page == Page::Settings, |content| content
-                    .child(card().child(section("Voice & Microphone"))
-                        .child(div().flex().gap_2().flex_wrap()
-                            .child(button("voice", "Push-to-talk", self.settings.voice).on_click(cx.listener(|this, _, _, cx| { this.settings.voice = !this.settings.voice; cx.notify(); })))
-                            .child(button("speak", "Speak replies", self.settings.speak).on_click(cx.listener(|this, _, _, cx| { this.settings.speak = !this.settings.speak; cx.notify(); })))
-                            .child(button("refresh", "Refresh mics", false).on_click(cx.listener(|this, _, _, cx| { this.microphones = audio::microphones(); cx.notify(); })))
-                            .child(button("test-mic", "Test mic", false).on_click(cx.listener(|this, _, _, cx| {
-                                let name = this.settings.microphone.clone();
-                                let sender = this.sender.clone();
-                                this.status = "Speak to test your microphone…".into();
-                                std::thread::spawn(move || {
-                                    let result = audio::Recording::start(name.as_deref()).and_then(|recording| {
-                                        std::thread::sleep(Duration::from_millis(650));
-                                        recording.finish()
-                                    });
-                                    let _ = sender.send(ResultEvent::Status(match result {
-                                        Ok((_, peak)) if peak > 250 => "Microphone picked up audio.".into(),
-                                        Ok(_) => "Microphone level is low.".into(),
-                                        Err(error) => error,
-                                    }));
-                                });
-                                cx.notify();
-                            }))))
-                        .child(div().flex().gap_2().flex_wrap()
-                            .child(button("mic-default", "System microphone", self.settings.microphone.is_none()).on_click(cx.listener(|this, _, _, cx| { this.settings.microphone = None; cx.notify(); })))
-                            .children(self.microphones.iter().enumerate().map(|(index, mic)| {
-                                let name = mic.clone();
-                                button(("mic", index), name.clone(), self.settings.microphone.as_ref() == Some(mic))
-                                    .on_click(cx.listener(move |this, _, _, cx| { this.settings.microphone = Some(name.clone()); cx.notify(); }))
-                            })))
-                        .child(div().flex().items_center().gap_3().text_sm().child("Push-to-talk key").child(div().w(px(75.)).child(Input::new(&self.keybind))))
-                        .child(button("save-voice", "Save & Test Settings", true).on_click(cx.listener(|this, _, window, cx| this.save_test(window, cx)))))
-                    .child(self.render_horizon_card(cx))))
+        v_flex()
+            .id("app")
+            .font_family("Lexend")
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(
+                TitleBar::new().child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .pr_3()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Player 2 NPC"),
+                                )
+                                .child(Tag::secondary().small().child("No Client Mod")),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(badge("AI", state.ready))
+                                .child(badge("Server", state.connected > 0)),
+                        ),
+                ),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        v_flex()
+                            .w(px(210.))
+                            .h_full()
+                            .flex_shrink_0()
+                            .p_4()
+                            .gap_2()
+                            .bg(cx.theme().sidebar)
+                            .border_r_1()
+                            .border_color(border)
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .child("MENU"),
+                            )
+                            .children(
+                                [
+                                    (Page::Home, "Play"),
+                                    (Page::Companion, "Companion"),
+                                    (Page::Settings, "Settings"),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, (target, label))| {
+                                    let active = page == target;
+                                    let btn = Button::new(("nav", index))
+                                        .label(label)
+                                        .w_full()
+                                        .justify_start();
+                                    if active {
+                                        btn.primary()
+                                    } else {
+                                        btn.ghost()
+                                    }
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.page = target;
+                                        cx.notify();
+                                    }))
+                                }),
+                            )
+                            .child(div().flex_1())
+                            .child(div().h(px(1.)).w_full().bg(border))
+                            .child(
+                                div()
+                                    .px_2()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(if state.connected > 0 {
+                                        "Connected to server"
+                                    } else {
+                                        "Waiting for server"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .id("content")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_y_scroll()
+                            .overflow_x_hidden()
+                            .p_6()
+                            .gap_4()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .px_4()
+                                    .py_2()
+                                    .rounded_lg()
+                                    .bg(cx.theme().secondary)
+                                    .border_1()
+                                    .border_color(border)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .text_color(cx.theme().foreground)
+                                            .child(format!("Status: {}", self.status)),
+                                    )
+                                    .child(if self.talking {
+                                        Tag::danger().small().child("Listening…")
+                                    } else if self.settings.voice {
+                                        Tag::success().small().child("Voice Ready")
+                                    } else {
+                                        Tag::secondary().small().child("Click to Talk")
+                                    }),
+                            )
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_2xl()
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(title),
+                                    )
+                                    .child(div().text_sm().text_color(muted).child(subtitle)),
+                            )
+                            .when(page == Page::Home, |content| {
+                                if state.connected > 0 {
+                                    content
+                                        .child(self.render_server_card(&state, cx))
+                                        .child(
+                                            card(cx)
+                                                .child(section("Quick Voice Tips", cx))
+                                                .child(div().w_full().min_w_0().text_sm().text_color(muted).child(format!("Hold '{ptt_key}' in-game or use 'Click to Talk' above. Try saying: \"Follow me\", \"Defend me\", \"Give me 10 cobblestone\", or \"What are you carrying?\""))),
+                                        )
+                                        .child(self.render_provider_card(cx))
+                                } else {
+                                    content
+                                        .child(self.render_provider_card(cx))
+                                        .child(self.render_server_card(&state, cx))
+                                }
+                            })
+                            .when(page == Page::Companion, |content| {
+                                content.child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap_5()
+                                        .items_start()
+                                        .child(div().flex_1().min_w_0().child(companion_preview(
+                                            &self.settings.companion_skin,
+                                            self.companion_name.read(cx).value().to_string(),
+                                            cx,
+                                        )))
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_4()
+                                                .child(
+                                                    card(cx)
+                                                        .child(section("Companion Name & Preview", cx))
+                                                        .child(Input::new(&self.companion_name))
+                                                        .child(h_flex().gap_2().flex_wrap().children(
+                                                            [("teal", "Teal"), ("coral", "Coral"), ("violet", "Violet")]
+                                                                .into_iter()
+                                                                .map(|(skin, label)| {
+                                                                    button(
+                                                                        skin,
+                                                                        label,
+                                                                        self.settings.companion_skin == skin,
+                                                                    )
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.settings.companion_skin = skin.into();
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                }),
+                                                        ))
+                                                        .child(div().text_xs().text_color(muted).child("Click Save changes to update your companion's name live in-game.")),
+                                                )
+                                                .child(
+                                                    Button::new("save-companion")
+                                                        .label("Save changes")
+                                                        .primary()
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.save_companion(window, cx)
+                                                        })),
+                                                ),
+                                        ),
+                                )
+                            })
+                            .when(page == Page::Settings, |content| {
+                                content
+                                    .child(
+                                        card(cx)
+                                            .child(section("Voice & Microphone", cx))
+                                            .child(
+                                                h_flex()
+                                                    .gap_6()
+                                                    .flex_wrap()
+                                                    .child(
+                                                        Switch::new("voice")
+                                                            .checked(self.settings.voice)
+                                                            .label("Push-to-talk")
+                                                            .on_click(cx.listener(|this, checked, _, cx| {
+                                                                this.settings.voice = *checked;
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        Switch::new("speak")
+                                                            .checked(self.settings.speak)
+                                                            .label("Speak replies")
+                                                            .on_click(cx.listener(|this, checked, _, cx| {
+                                                                this.settings.speak = *checked;
+                                                                cx.notify();
+                                                            })),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .flex_wrap()
+                                                    .child(
+                                                        button("refresh", "Refresh mics", false)
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.microphones = audio::microphones();
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        button("test-mic", "Test mic", false)
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                let name = this.settings.microphone.clone();
+                                                                let sender = this.sender.clone();
+                                                                this.status = "Speak to test your microphone…".into();
+                                                                std::thread::spawn(move || {
+                                                                    let result = audio::Recording::start(name.as_deref()).and_then(|recording| {
+                                                                        std::thread::sleep(Duration::from_millis(650));
+                                                                        recording.finish()
+                                                                    });
+                                                                    let _ = sender.send(ResultEvent::Status(match result {
+                                                                        Ok((_, peak)) if peak > 250 => "Microphone picked up audio.".into(),
+                                                                        Ok(_) => "Microphone level is low.".into(),
+                                                                        Err(error) => error,
+                                                                    }));
+                                                                });
+                                                                cx.notify();
+                                                            })),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .flex_wrap()
+                                                    .child(
+                                                        button(
+                                                            "mic-default",
+                                                            "System microphone",
+                                                            self.settings.microphone.is_none(),
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.settings.microphone = None;
+                                                            cx.notify();
+                                                        })),
+                                                    )
+                                                    .children(self.microphones.iter().enumerate().map(|(index, mic)| {
+                                                        let name = mic.clone();
+                                                        button(
+                                                            ("mic", index),
+                                                            name.clone(),
+                                                            self.settings.microphone.as_ref() == Some(mic),
+                                                        )
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.settings.microphone = Some(name.clone());
+                                                            cx.notify();
+                                                        }))
+                                                    })),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_3()
+                                                    .text_sm()
+                                                    .child("Push-to-talk key")
+                                                    .child(div().w(px(75.)).child(Input::new(&self.keybind))),
+                                            )
+                                            .child(
+                                                Button::new("save-voice")
+                                                    .label("Save & Test Settings")
+                                                    .primary()
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.save_test(window, cx)
+                                                    })),
+                                            ),
+                                    )
+                                    .child(self.render_horizon_card(cx))
+                            }),
+                    ),
+            )
     }
 }
 
-fn companion_preview(skin: &str, name: String) -> Div {
+fn companion_preview(skin: &str, name: String, cx: &App) -> Div {
     let (shirt, arms) = match skin {
         "coral" => (0xb85d58, 0xd67b70),
         "violet" => (0x725a9e, 0x967bbb),
         _ => (0x367978, 0x4a9898),
     };
     div()
-        .h(px(475.))
+        .w_full()
+        .min_w_0()
+        .h(px(440.))
         .rounded_lg()
         .border_1()
-        .border_color(rgb(0x625681))
-        .bg(rgb(0x302b50))
+        .border_color(cx.theme().border)
+        .bg(cx.theme().group_box)
         .p_4()
         .flex()
         .flex_col()
@@ -1098,13 +1353,7 @@ fn companion_preview(skin: &str, name: String) -> Div {
         .child(
             div()
                 .self_start()
-                .px_3()
-                .py_1()
-                .rounded_md()
-                .bg(rgb(0x24233d))
-                .text_sm()
-                .text_color(rgb(0x8af0ce))
-                .child("●  LIVE PREVIEW"),
+                .child(Tag::success().small().child("LIVE PREVIEW")),
         )
         .child(
             div()
@@ -1141,46 +1390,43 @@ fn companion_preview(skin: &str, name: String) -> Div {
                         .child(div().w(px(45.)).h(px(95.)).bg(rgb(0x334359))),
                 ),
         )
-        .child(div().text_sm().text_color(rgb(0xdad4f0)).child(name))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(cx.theme().foreground)
+                .child(name),
+        )
 }
 
-fn button(
-    id: impl Into<ElementId>,
-    title: impl Into<SharedString>,
-    selected: bool,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .border_1()
-        .text_sm()
-        .cursor_pointer()
-        .border_color(rgb(if selected { 0xa855f7 } else { 0x41405b }))
-        .bg(rgb(if selected { 0x493068 } else { 0x211f31 }))
-        .hover(|style| style.bg(rgb(0x554078)))
-        .child(title.into())
+fn button(id: impl Into<ElementId>, title: impl Into<SharedString>, selected: bool) -> Button {
+    let btn = Button::new(id).label(title).small();
+    if selected {
+        btn.primary()
+    } else {
+        btn.outline()
+    }
 }
 
-fn badge(label: &'static str, active: bool, green: u32) -> Div {
-    div()
-        .rounded_md()
-        .px_2()
-        .py_1()
-        .bg(rgb(0x202d3d))
-        .text_color(rgb(if active { green } else { 0xa8b7cb }))
-        .child(label)
+fn badge(label: &'static str, active: bool) -> Tag {
+    if active {
+        Tag::success().small().child(label)
+    } else {
+        Tag::secondary().small().child(label)
+    }
 }
 
-fn card() -> Div {
+fn card(cx: &App) -> Div {
     div()
+        .w_full()
+        .min_w_0()
+        .overflow_x_hidden()
         .flex()
         .flex_col()
-        .gap_2()
-        .p_4()
+        .gap_3()
+        .p_5()
         .rounded_lg()
         .border_1()
-        .border_color(rgb(0x39344e))
-        .bg(rgb(0x1c1a2b))
+        .border_color(cx.theme().border)
+        .bg(cx.theme().group_box)
 }
