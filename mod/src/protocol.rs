@@ -4,6 +4,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 pub const VERSION: u8 = 1;
+pub const DEFAULT_SERVER_BRIDGE_PORT: u16 = 25575;
 pub const MAX_FRAME: usize = 16 * 1024;
 pub const MAX_PROMPT: usize = 512;
 pub const MAX_REPLY: usize = 512;
@@ -69,6 +70,8 @@ pub struct Prompt {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ServerMessage {
     Welcome,
+    Linked { token: String, player: String },
+    AuthError { message: String },
     Prompt(Prompt),
     Outcome { text: String },
 }
@@ -76,6 +79,8 @@ pub enum ServerMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ClientMessage {
+    Link { version: u8, code: String },
+    Auth { version: u8, token: String },
     Ready { ready: bool },
     SetName { name: String },
     Transcript { text: String },

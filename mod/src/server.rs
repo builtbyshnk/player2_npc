@@ -123,9 +123,21 @@ pub fn inventory_for(entity: EntityRef) -> Option<AttachedItems> {
     })
 }
 
-pub fn receive(player: PlayerRef, input: ClientMessage) {
+pub fn is_companion(entity: EntityRef) -> bool {
+    is_companion_id(entity.id())
+}
+
+pub fn is_companion_id(entity_id: u32) -> bool {
+    STATE.lock().unwrap().players.values().any(|session| {
+        session
+            .body
+            .is_some_and(|body| body.entity.id() == entity_id)
+    })
+}
+
+pub fn receive_uuid(uuid: u128, input: ClientMessage) {
     let mut state = STATE.lock().unwrap();
-    let session = state.players.entry(player.uuid()).or_default();
+    let session = state.players.entry(uuid).or_default();
     match input {
         ClientMessage::Ready { ready } => {
             if !ready {
@@ -252,6 +264,18 @@ pub fn command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>) ->
                     tell(host, player, error);
                 }
             }
+            return Flow::Cancel;
+        }
+        "link" => {
+            let name = player.name(host).unwrap_or_else(|| "Player".into());
+            let code = crate::bridge_server::create_link_code(player.uuid(), name);
+            tell(
+                host,
+                player,
+                &format!(
+                    "Link code: {code} (valid for 2 minutes). Enter your server address and this code in Player 2 NPC."
+                ),
+            );
             return Flow::Cancel;
         }
         _ => return Flow::Continue,
@@ -602,6 +626,9 @@ fn targets(
         .unwrap_or_default()
         .into_iter()
         .filter_map(|entity| {
+            if is_companion(entity) {
+                return None;
+            }
             let kind = entity.kind(host)?.id(host);
             (hostile(&kind)
                 && near(host, player, entity, RANGE)
@@ -1083,7 +1110,6 @@ mod tests {
         assert!(hostile("minecraft:zombie"));
         assert!(!hostile("minecraft:player"));
         assert!(!hostile("minecraft:villager"));
-        assert!(!hostile(KIND));
     }
 }
 

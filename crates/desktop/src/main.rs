@@ -8,7 +8,7 @@ mod bridge;
 mod horizon;
 mod provider;
 
-use bridge::{Shared, State};
+use bridge::{ServerAuth, ServerEvent, Shared, State, VoiceCommand, connect_to_server};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{prelude::*, *};
 use horizon::{
@@ -115,11 +115,18 @@ struct Panel {
     groq_saved: bool,
     model: Entity<InputState>,
     keybind: Entity<InputState>,
+    server_addr: Entity<InputState>,
+    link_code: Entity<InputState>,
     launcher: Entity<InputState>,
     launchers: Vec<DetectedLauncher>,
     ollama_models: Vec<String>,
     ollama_running: Option<bool>,
     pulling_model: bool,
+    talking: bool,
+    server_connecting: bool,
+    voice_tx: Option<mpsc::Sender<VoiceCommand>>,
+    server_events: mpsc::Receiver<ServerEvent>,
+    server_sender: mpsc::Sender<ServerEvent>,
     microphones: Vec<String>,
     instances: Vec<HorizonInstance>,
     instance: Option<String>,
@@ -144,6 +151,7 @@ impl Panel {
             &settings.ollama_model
         };
         let (sender, results) = mpsc::channel();
+        let (server_sender, server_events) = mpsc::channel();
         let title = bridge
             .as_ref()
             .err()
@@ -183,6 +191,14 @@ impl Panel {
                         .to_ascii_uppercase(),
                 )
             }),
+            server_addr: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Server address (e.g. play.example.com or 127.0.0.1)")
+                    .default_value(settings.server_addr.clone())
+            }),
+            link_code: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("6-letter code from /companion link")
+            }),
             launcher: cx.new(|cx| {
                 InputState::new(window, cx)
                     .default_value(initial_launcher.to_string_lossy().into_owned())
@@ -191,6 +207,11 @@ impl Panel {
             ollama_models: Vec::new(),
             ollama_running: None,
             pulling_model: false,
+            talking: false,
+            server_connecting: false,
+            voice_tx: None,
+            server_events,
+            server_sender,
             microphones: audio::microphones(),
             instances: Vec::new(),
             instance: None,
@@ -203,6 +224,9 @@ impl Panel {
         panel.refresh_ollama(cx);
         if !panel.launchers.is_empty() {
             panel.find_instances(cx);
+        }
+        if !panel.settings.server_addr.trim().is_empty() && panel.settings.server_token.is_some() {
+            panel.connect_server(cx);
         }
         cx.spawn(async move |this, cx| {
             loop {
@@ -284,6 +308,28 @@ impl Panel {
                     self.find_instances(cx);
                 }
                 ResultEvent::ModInstalled(Err(error)) => self.status = error,
+            }
+        }
+        while let Ok(event) = self.server_events.try_recv() {
+            match event {
+                ServerEvent::Linked { token, player } => {
+                    self.server_connecting = false;
+                    self.settings.server_token = Some(token);
+                    self.settings.player_name = Some(player.clone());
+                    self.save_settings_to_disk();
+                    self.status =
+                        format!("Linked as {player}! Keep this app open and talk anytime.");
+                }
+                ServerEvent::Connected => {
+                    self.server_connecting = false;
+                    self.status = "Connected to server! Ready to talk.".into();
+                }
+                ServerEvent::Disconnected(reason) => {
+                    self.server_connecting = false;
+                    self.talking = false;
+                    self.voice_tx = None;
+                    self.status = reason;
+                }
             }
         }
         let activity = self.shared.lock().unwrap().activity.clone();
@@ -497,11 +543,83 @@ impl Panel {
         cx.write_to_clipboard(ClipboardItem::new_string(MOD_URL.to_owned()));
         let launcher = self.launcher.read(cx).value();
         self.status = if Command::new(launcher.trim()).spawn().is_ok() {
-            "Opened Horizon Launcher. Make sure Player 2 NPC is enabled in Mods, then launch!"
+            "Opened Horizon Launcher. Join your server (no client mod needed) and run /companion link."
         } else {
-            "Mod link copied. Open Horizon Launcher and install it from the Mods page."
+            "Open Horizon Launcher, join your server (no client mod needed), and run /companion link."
         }
         .into();
+        cx.notify();
+    }
+
+    fn save_settings_to_disk(&self) {
+        if let Some(directory) = &self.directory {
+            let _ = serde_json::to_vec_pretty(&self.settings)
+                .map_err(std::io::Error::other)
+                .and_then(|bytes| std::fs::write(directory.join("settings.json"), bytes));
+        }
+        let mut live = self.shared.lock().unwrap();
+        live.settings = self.settings.clone();
+        live.generation = live.generation.wrapping_add(1);
+    }
+
+    fn connect_server(&mut self, cx: &mut Context<Self>) {
+        if self.server_connecting || self.voice_tx.is_some() {
+            return;
+        }
+        let addr = self.server_addr.read(cx).value().trim().to_string();
+        if addr.is_empty() {
+            self.status = "Enter your Minecraft server address first.".into();
+            cx.notify();
+            return;
+        }
+        let code = self.link_code.read(cx).value().trim().to_string();
+        let auth = if !code.is_empty() {
+            ServerAuth::Link(code)
+        } else if let Some(token) = &self.settings.server_token {
+            ServerAuth::Token(token.clone())
+        } else {
+            self.status = "Run /companion link in-game and enter the 6-letter code.".into();
+            cx.notify();
+            return;
+        };
+
+        self.settings.server_addr = addr.clone();
+        self.save_settings_to_disk();
+        self.server_connecting = true;
+        self.status = format!("Connecting to {addr}…");
+        let (voice_tx, voice_rx) = mpsc::channel();
+        self.voice_tx = Some(voice_tx);
+        let shared = self.shared.clone();
+        let events_tx = self.server_sender.clone();
+        std::thread::spawn(move || {
+            connect_to_server(addr, auth, shared, voice_rx, events_tx);
+        });
+        cx.notify();
+    }
+
+    fn disconnect_server(&mut self, cx: &mut Context<Self>) {
+        if let Some(tx) = self.voice_tx.take() {
+            let _ = tx.send(VoiceCommand::Disconnect);
+        }
+        self.talking = false;
+        self.server_connecting = false;
+        self.status = "Disconnected from server.".into();
+        cx.notify();
+    }
+
+    fn toggle_talk(&mut self, cx: &mut Context<Self>) {
+        let Some(tx) = &self.voice_tx else {
+            self.status = "Connect to your server first.".into();
+            cx.notify();
+            return;
+        };
+        if self.talking {
+            self.talking = false;
+            let _ = tx.send(VoiceCommand::Stop);
+        } else {
+            self.talking = true;
+            let _ = tx.send(VoiceCommand::Start);
+        }
         cx.notify();
     }
 
@@ -698,6 +816,81 @@ impl Panel {
         )
     }
 
+    fn render_server_card(&self, state: &State, cx: &mut Context<Self>) -> Div {
+        let muted = rgb(0x9aacc0);
+        let connected = state.connected > 0;
+        let link_label = if connected {
+            self.settings
+                .player_name
+                .as_deref()
+                .map(|name| format!("Connected as {name}"))
+                .unwrap_or_else(|| "Connected to server".into())
+        } else if self.server_connecting {
+            "Connecting…".into()
+        } else {
+            "Not connected".into()
+        };
+
+        card()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xd0e5f7))
+                            .child("2. Connect to Server (No Client Mod Needed)"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(if connected { 0x86d8a8 } else { 0xfbbf24 }))
+                            .child(link_label),
+                    ),
+            )
+            .child(Input::new(&self.server_addr))
+            .child(Input::new(&self.link_code))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .when(!connected && !self.server_connecting, |row| {
+                        row.child(
+                            button("connect-server", "Connect", true)
+                                .on_click(cx.listener(|this, _, _, cx| this.connect_server(cx))),
+                        )
+                    })
+                    .when(connected || self.server_connecting, |row| {
+                        row.child(
+                            button("disconnect-server", "Disconnect", false)
+                                .on_click(cx.listener(|this, _, _, cx| this.disconnect_server(cx))),
+                        )
+                    })
+                    .when(connected, |row| {
+                        let talk_label = if self.talking {
+                            "Stop & Send Voice"
+                        } else {
+                            "Click to Talk"
+                        };
+                        row.child(
+                            button("talk-now", talk_label, self.talking)
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_talk(cx))),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Friends join with vanilla Official or Free Horizon (no client mod). Type /companion link in-game once to get your 6-letter code."),
+            )
+    }
+
     fn render_horizon_card(&self, cx: &mut Context<Self>) -> Div {
         let muted = rgb(0x9aacc0);
         let current_launcher = self.launcher.read(cx).value().trim().to_string();
@@ -842,11 +1035,11 @@ impl Render for Panel {
                     .child(div().text_sm().text_color(muted).child(subtitle)))
                 .when(page == Page::QuickSetup, |content| content
                     .child(self.render_provider_card(cx))
-                    .child(self.render_horizon_card(cx))
-                    .child(card().child(section("3. Summon in Horizon"))
-                        .child(div().text_sm().text_color(muted).child("Keep this app open, launch your instance in Horizon, join your server, and type:"))
-                        .child("/companion summon")
-                        .child("/companion say Can you give me 10 cobblestone?")))
+                    .child(self.render_server_card(&state, cx))
+                    .child(card().child(section("3. Talk & Play in Horizon"))
+                        .child(div().text_sm().text_color(muted).child("Join your server in Official or Free Horizon (no mod needed on your client), run /companion summon, and click 'Click to Talk' above (or hold your Push-to-Talk key on Windows)."))
+                        .child("/companion link")
+                        .child("/companion summon")))
                 .when(page == Page::Companion, |content| content.child(div().flex().gap_5().items_start()
                     .child(div().flex_1().child(companion_preview(&self.settings.companion_skin, self.companion_name.read(cx).value().to_string())))
                     .child(div().flex_1().flex().flex_col().gap_4()
@@ -860,13 +1053,14 @@ impl Render for Panel {
                             .child(div().text_sm().text_color(muted).child("Summon your AI companion in Horizon after the mod is connected.")))
                         .child(button("save-companion", "Save changes", true).on_click(cx.listener(|this, _, window, cx| this.save_companion(window, cx)))))))
                 .when(page == Page::Horizon, |content| content
+                    .child(self.render_server_card(&state, cx))
                     .child(self.render_horizon_card(cx))
                     .child(card().child(section("Connection help"))
-                        .child(div().text_sm().text_color(muted).child("Mod waiting means the desktop app has not connected to a modded Horizon client. Launch the matching instance and join a dedicated server with the mod installed on both client and server.")))
+                        .child(div().text_sm().text_color(muted).child("Only the server needs the Player 2 NPC mod. Players can join with vanilla Official Horizon or Horizon Free, run /companion link in chat, and connect this app directly to the server.")))
                     .child(card().child(section("In Horizon"))
+                        .child("/companion link")
                         .child("/companion summon")
-                        .child("/companion inventory")
-                        .child("/companion say Can you give me 10 cobblestone?")))
+                        .child("/companion inventory")))
                 .when(page == Page::Provider, |content| content
                     .child(self.render_provider_card(cx)))
                 .when(page == Page::Voice, |content| content

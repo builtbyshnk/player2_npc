@@ -1,11 +1,12 @@
 use crate::audio::{self, Recording};
 use crate::provider::{Provider, Settings};
 use player2_npc_protocol::{
-    ClientMessage, Endpoint, ServerMessage, ToDesktop, ToGame, VERSION, read_frame, write_frame,
+    ClientMessage, DEFAULT_SERVER_BRIDGE_PORT, Endpoint, ServerMessage, ToDesktop, ToGame, VERSION,
+    read_frame, write_frame,
 };
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -348,7 +349,10 @@ fn serve(writer: &mut TcpStream, shared: &Shared) -> io::Result<()> {
                     }
                 }
                 ToDesktop::Game {
-                    message: ServerMessage::Welcome,
+                    message:
+                        ServerMessage::Welcome
+                        | ServerMessage::Linked { .. }
+                        | ServerMessage::AuthError { .. },
                     ..
                 } => {}
                 ToDesktop::VoiceStart { .. }
@@ -450,4 +454,372 @@ fn serve(writer: &mut TcpStream, shared: &Shared) -> io::Result<()> {
             }
         }
     }
+}
+
+pub enum ServerAuth {
+    Link(String),
+    Token(String),
+}
+
+pub enum VoiceCommand {
+    Start,
+    Stop,
+    Cancel,
+    Disconnect,
+}
+
+pub enum ServerEvent {
+    Linked { token: String, player: String },
+    Connected,
+    Disconnected(String),
+}
+
+pub fn normalize_server_addr(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with('[') {
+        if trimmed.contains("]:") {
+            trimmed.to_owned()
+        } else {
+            format!("{trimmed}:{DEFAULT_SERVER_BRIDGE_PORT}")
+        }
+    } else if trimmed.contains(':') {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}:{DEFAULT_SERVER_BRIDGE_PORT}")
+    }
+}
+
+pub fn connect_to_server(
+    addr: String,
+    auth: ServerAuth,
+    shared: Shared,
+    voice_rx: mpsc::Receiver<VoiceCommand>,
+    events_tx: mpsc::Sender<ServerEvent>,
+) {
+    let normalized = normalize_server_addr(&addr);
+    let Ok(mut addrs) = normalized.to_socket_addrs() else {
+        let _ = events_tx.send(ServerEvent::Disconnected(format!(
+            "Could not resolve server address: {normalized}"
+        )));
+        return;
+    };
+    let Some(sock_addr) = addrs.next() else {
+        let _ = events_tx.send(ServerEvent::Disconnected(format!(
+            "Could not resolve server address: {normalized}"
+        )));
+        return;
+    };
+    let mut writer = match TcpStream::connect_timeout(&sock_addr, Duration::from_secs(6)) {
+        Ok(stream) => stream,
+        Err(_) => {
+            let _ = events_tx.send(ServerEvent::Disconnected(format!(
+                "Could not connect to {normalized}. Make sure the server is running and port {DEFAULT_SERVER_BRIDGE_PORT} is open."
+            )));
+            return;
+        }
+    };
+    let _ = writer.set_read_timeout(Some(Duration::from_secs(6)));
+    let _ = writer.set_write_timeout(Some(Duration::from_secs(6)));
+    let hello = match auth {
+        ServerAuth::Link(code) => ClientMessage::Link {
+            version: VERSION,
+            code,
+        },
+        ServerAuth::Token(token) => ClientMessage::Auth {
+            version: VERSION,
+            token,
+        },
+    };
+    if write_frame(&mut writer, &hello).is_err() {
+        let _ = events_tx.send(ServerEvent::Disconnected(
+            "Failed to send handshake to server.".into(),
+        ));
+        return;
+    }
+    let reply = match read_frame::<_, ServerMessage>(&mut writer) {
+        Ok(reply) => reply,
+        Err(_) => {
+            let _ = events_tx.send(ServerEvent::Disconnected(
+                "Server closed the connection during handshake.".into(),
+            ));
+            return;
+        }
+    };
+    match reply {
+        ServerMessage::Linked { token, player } => {
+            let _ = events_tx.send(ServerEvent::Linked { token, player });
+        }
+        ServerMessage::Welcome => {
+            let _ = events_tx.send(ServerEvent::Connected);
+        }
+        ServerMessage::AuthError { message } => {
+            let _ = events_tx.send(ServerEvent::Disconnected(message));
+            return;
+        }
+        _ => {
+            let _ = events_tx.send(ServerEvent::Disconnected(
+                "Unexpected handshake reply from server.".into(),
+            ));
+            return;
+        }
+    }
+
+    let _ = writer.set_read_timeout(None);
+    shared.lock().unwrap().connected += 1;
+    let outcome = serve_server(&mut writer, &shared, &voice_rx);
+    let _ = writer.shutdown(Shutdown::Both);
+    {
+        let mut s = shared.lock().unwrap();
+        s.connected = s.connected.saturating_sub(1);
+    }
+    let reason = match outcome {
+        Ok(()) => "Disconnected from server.".into(),
+        Err(err) => format!("Server connection lost: {err}"),
+    };
+    let _ = events_tx.send(ServerEvent::Disconnected(reason));
+}
+
+fn serve_server(
+    writer: &mut TcpStream,
+    shared: &Shared,
+    voice_rx: &mpsc::Receiver<VoiceCommand>,
+) -> io::Result<()> {
+    let mut reader = writer.try_clone()?;
+    let (incoming, receive) = mpsc::sync_channel(12);
+    thread::spawn(move || {
+        while let Ok(message) = read_frame::<_, ServerMessage>(&mut reader) {
+            if incoming.send(message).is_err() {
+                break;
+            }
+        }
+    });
+    let (results, jobs) = mpsc::channel();
+    let mut generation = None;
+    let mut job_epoch = 0u64;
+    let mut pending = None;
+    let mut transcribing = false;
+    let mut recording: Option<(Recording, Instant)> = None;
+    let mut speaking = None;
+    let mut ptt_was_down = false;
+
+    loop {
+        let state = shared.lock().unwrap().clone();
+        if generation != Some(state.generation) {
+            generation = Some(state.generation);
+            recording = None;
+            pending = None;
+            transcribing = false;
+            job_epoch = job_epoch.wrapping_add(1);
+            write_frame(
+                writer,
+                &ClientMessage::SetName {
+                    name: state.settings.companion_name.clone(),
+                },
+            )?;
+            write_frame(writer, &ClientMessage::Ready { ready: state.ready })?;
+        }
+
+        if state.settings.voice && state.ready {
+            let down = is_ptt_key_pressed(&state.settings.key);
+            if down && !ptt_was_down && !transcribing && recording.is_none() {
+                match Recording::start(state.settings.microphone.as_deref()) {
+                    Ok(input) => {
+                        recording = Some((input, Instant::now()));
+                        shared.lock().unwrap().activity = "Listening…".into();
+                    }
+                    Err(text) => shared.lock().unwrap().activity = text,
+                }
+            } else if !down
+                && ptt_was_down
+                && let Some((input, _)) = recording.take()
+            {
+                finish_voice_recording(input, &shared, &results, job_epoch, &mut transcribing);
+            }
+            ptt_was_down = down;
+        } else {
+            ptt_was_down = false;
+        }
+
+        while let Ok(cmd) = voice_rx.try_recv() {
+            match cmd {
+                VoiceCommand::Disconnect => return Ok(()),
+                VoiceCommand::Cancel => {
+                    recording = None;
+                    shared.lock().unwrap().activity = "Voice cancelled.".into();
+                }
+                VoiceCommand::Start if state.ready && !transcribing && recording.is_none() => {
+                    match Recording::start(state.settings.microphone.as_deref()) {
+                        Ok(input) => {
+                            recording = Some((input, Instant::now()));
+                            shared.lock().unwrap().activity = "Listening…".into();
+                        }
+                        Err(text) => shared.lock().unwrap().activity = text,
+                    }
+                }
+                VoiceCommand::Start => {
+                    if !state.ready {
+                        shared.lock().unwrap().activity =
+                            "Set up and test your AI provider before talking.".into();
+                    }
+                }
+                VoiceCommand::Stop => {
+                    if let Some((input, _)) = recording.take() {
+                        finish_voice_recording(
+                            input,
+                            &shared,
+                            &results,
+                            job_epoch,
+                            &mut transcribing,
+                        );
+                    }
+                }
+            }
+        }
+
+        match receive.recv_timeout(Duration::from_millis(20)) {
+            Ok(event) => {
+                let mut events = vec![event];
+                while let Ok(more) = receive.try_recv() {
+                    events.push(more);
+                }
+                for msg in events {
+                    match msg {
+                        ServerMessage::Prompt(prompt) => {
+                            let request = prompt.request;
+                            if !state.ready || pending.is_some() {
+                                write_frame(writer, &ClientMessage::Failed { request })?;
+                                continue;
+                            }
+                            let results = results.clone();
+                            pending = Some(request);
+                            let epoch = job_epoch;
+                            let settings = state.settings.clone();
+                            thread::spawn(move || {
+                                let result = Provider::new()
+                                    .and_then(|provider| provider.decide(&settings, &prompt));
+                                let _ = results.send((epoch, Job::Game { request, result }));
+                            });
+                        }
+                        ServerMessage::Outcome { text } => {
+                            shared.lock().unwrap().activity = text.clone();
+                            if state.settings.speak
+                                && player2_npc_protocol::valid_text(
+                                    &text,
+                                    player2_npc_protocol::MAX_REPLY,
+                                )
+                                && speaking
+                                    .as_ref()
+                                    .is_none_or(thread::JoinHandle::is_finished)
+                            {
+                                let shared = shared.clone();
+                                speaking = Some(thread::spawn(move || {
+                                    if let Err(error) = Provider::new()
+                                        .and_then(|provider| provider.speak(&text))
+                                        .and_then(audio::play)
+                                    {
+                                        shared.lock().unwrap().activity = error;
+                                    }
+                                }));
+                            }
+                        }
+                        ServerMessage::Welcome
+                        | ServerMessage::Linked { .. }
+                        | ServerMessage::AuthError { .. } => {}
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+
+        if recording
+            .as_ref()
+            .is_some_and(|(_, since)| since.elapsed() >= Duration::from_secs(20))
+        {
+            recording = None;
+            shared.lock().unwrap().activity = "Recording stopped after 20 seconds.".into();
+        }
+
+        while let Ok((epoch, job)) = jobs.try_recv() {
+            if epoch != job_epoch {
+                continue;
+            }
+            let (reply, error) = match job {
+                Job::Game { request, result } if pending == Some(request) => {
+                    pending = None;
+                    match result {
+                        Ok(intent) => (Some(ClientMessage::Resolve { request, intent }), None),
+                        Err(error) => (Some(ClientMessage::Failed { request }), Some(error)),
+                    }
+                }
+                Job::Voice { result } => {
+                    transcribing = false;
+                    match result {
+                        Ok(text) => {
+                            shared.lock().unwrap().activity = format!("Heard: {text}");
+                            (Some(ClientMessage::Transcript { text }), None)
+                        }
+                        Err(error) => (None, Some(error)),
+                    }
+                }
+                _ => continue,
+            };
+            if let Some(text) = error {
+                shared.lock().unwrap().activity = text;
+            }
+            if let Some(reply) = reply {
+                write_frame(writer, &reply)?;
+            }
+        }
+    }
+}
+
+fn finish_voice_recording(
+    input: Recording,
+    shared: &Shared,
+    results: &mpsc::Sender<(u64, Job)>,
+    epoch: u64,
+    transcribing: &mut bool,
+) {
+    match input.finish() {
+        Ok((audio, _)) => {
+            *transcribing = true;
+            shared.lock().unwrap().activity = "Transcribing…".into();
+            let results = results.clone();
+            thread::spawn(move || {
+                let result = Provider::new().and_then(|provider| provider.transcribe(audio));
+                let _ = results.send((epoch, Job::Voice { result }));
+            });
+        }
+        Err(text) => {
+            shared.lock().unwrap().activity = text;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_ptt_key_pressed(key: &str) -> bool {
+    unsafe extern "system" {
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+    }
+    let Some(ch) = key
+        .strip_prefix("key.keyboard.")
+        .and_then(|s| s.bytes().next())
+    else {
+        return false;
+    };
+    let vk = match ch {
+        b'a'..=b'z' => i32::from(ch.to_ascii_uppercase()),
+        b'0'..=b'9' => i32::from(ch),
+        _ => return false,
+    };
+    unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_ptt_key_pressed(_: &str) -> bool {
+    false
 }

@@ -49,6 +49,9 @@ pub struct Settings {
     pub speak: bool,
     pub microphone: Option<String>,
     pub key: String,
+    pub server_addr: String,
+    pub server_token: Option<String>,
+    pub player_name: Option<String>,
 }
 
 impl Default for Settings {
@@ -63,6 +66,9 @@ impl Default for Settings {
             speak: false,
             microphone: None,
             key: "key.keyboard.v".into(),
+            server_addr: String::new(),
+            server_token: None,
+            player_name: None,
         }
     }
 }

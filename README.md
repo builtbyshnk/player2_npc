@@ -6,16 +6,19 @@ An AI teammate you can summon on a dedicated Horizon server and talk to in natur
 
 ## Download & Quick Start (Windows & Linux)
 
-1. **Download the app** from [GitHub Releases](https://github.com/builtbyshnk/player2_npc/releases/latest):
+Players do **not** need to install or build any mod on their own computer — only the server runs the mod.
+
+1. **Download the desktop app** from [GitHub Releases](https://github.com/builtbyshnk/player2_npc/releases/latest):
    - **Windows:** Download `Player2NPC-Setup-x64.exe` and run the installer.
    - **Linux:** Download `Player2NPC-linux-x86_64.AppImage`, allow executing it (`chmod +x Player2NPC-linux-x86_64.AppImage`), and open it.
 2. **Set up AI (1 click)** on the **Quick Setup** screen:
-   - **Groq (Cloud):** Click **Get free Groq key**, paste your key, and click **Save & Test AI**.
+   - **Groq (Cloud):** Click **Get free Groq key**, paste your key, and click **Save & Test AI** (required for voice transcription & spoken replies).
    - **Local Ollama:** Start [Ollama](https://ollama.com/) — Player 2 NPC detects it automatically and lets you download `qwen3:4b` inside the app with one click.
-3. **Connect Horizon (Official or Horizon Free):**
-   - Player 2 NPC auto-detects both **Official Horizon** and **Horizon Free** and scans your `nightly-2026-12-13-7ec3f5b` instances.
-   - Click **Install Mod (1-Click)**, then **Open Horizon Launcher**, enable the mod in Mods, and join a dedicated Horizon server running Player 2 NPC.
-4. **Play:** Keep the desktop app open and run `/companion summon` in game. Stand nearby, open `/companion inventory`, move at least ten cobblestone into the companion’s inventory, then try `/companion say Can you give me 10 cobblestone?`.
+3. **Join & Link:**
+   - Open **Official Horizon** or **Horizon Free** (no client mod needed) and join your dedicated Horizon server.
+   - In-game, run `/companion link` to get a 6-letter code.
+   - Enter your server address (default bridge port `25575`) and the 6-letter code in **Player 2 NPC**, then click **Connect**.
+4. **Talk & Play:** Run `/companion summon` in game, then click **Click to Talk** in the app (or hold your Push-to-Talk key on Windows) and speak to your companion!
 
 For voice, select your microphone, turn on **Push-to-talk**, and save again. Hold the key while speaking and release it to send the request. Groq voice can also be used with Ollama text.
 

@@ -8,8 +8,7 @@ license_url = "https://github.com/builtbyshnk/player2_npc/blob/main/LICENSE"
 homepage = "https://github.com/builtbyshnk/player2_npc"
 issues = "https://github.com/builtbyshnk/player2_npc/issues"
 api = "0.2"
-side = "both"
-capabilities = ["registries"]
+side = "server"
 
 [native]
 game = "26.3"
