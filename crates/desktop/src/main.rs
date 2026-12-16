@@ -436,8 +436,9 @@ impl Panel {
                 self.settings.companion_name = name;
                 let mut live = self.shared.lock().unwrap();
                 live.settings.companion_name = self.settings.companion_name.clone();
+                live.settings.companion_skin = self.settings.companion_skin.clone();
                 live.generation = live.generation.wrapping_add(1);
-                self.status = "Companion settings saved.".into();
+                self.status = "Companion saved and updated live.".into();
             } else {
                 self.status = "Could not save your companion preview.".into();
             }
@@ -1049,7 +1050,7 @@ impl Render for Panel {
                 .child(div().flex().gap_2().children([("teal", "Teal"), ("coral", "Coral"), ("violet", "Violet")].into_iter().map(|(skin, label)| {
                     button(skin, label, self.settings.companion_skin == skin).on_click(cx.listener(move |this, _, _, cx| { this.settings.companion_skin = skin.into(); cx.notify(); }))
                 })))
-                .child(div().text_xs().text_color(muted).child("Saved designs are a desktop preview; in-game customization is not available yet.")))
+                .child(div().text_xs().text_color(muted).child("Click Save changes to update your companion's name live in-game (skin colors are a desktop preview).")))
                         .child(card().child(section("/companion summon"))
                             .child(div().text_sm().text_color(muted).child("Summon your AI companion in Horizon after the mod is connected.")))
                         .child(button("save-companion", "Save changes", true).on_click(cx.listener(|this, _, window, cx| this.save_companion(window, cx)))))))
