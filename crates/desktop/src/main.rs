@@ -18,8 +18,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 use horizon::{
-    DetectedLauncher, HORIZON_BUILD, HorizonInstance, MOD_URL, default_launcher_path,
-    detect_launchers, install_mod_to_instance, open_url, scan_instances,
+    DetectedLauncher, HORIZON_BUILD, HorizonAccount, HorizonInstance, HorizonServer,
+    default_launcher_path, detect_accounts_and_servers, detect_launchers, open_url, scan_instances,
 };
 use player2_npc_protocol::{Prompt, data_dir};
 use provider::{
@@ -108,6 +108,7 @@ enum ResultEvent {
     Provider(u64, Result<(), String>),
     Status(String),
     Instances(Result<Vec<HorizonInstance>, String>),
+    HorizonContext(Vec<HorizonAccount>, Vec<HorizonServer>),
     OllamaModels(Result<Vec<String>, String>),
     OllamaPull(String, Result<(), String>),
     ModInstalled(Result<PathBuf, String>),
@@ -135,6 +136,8 @@ struct Panel {
     link_code: Entity<InputState>,
     launcher: Entity<InputState>,
     launchers: Vec<DetectedLauncher>,
+    detected_accounts: Vec<HorizonAccount>,
+    detected_servers: Vec<HorizonServer>,
     ollama_models: Vec<String>,
     ollama_running: Option<bool>,
     pulling_model: bool,
@@ -224,6 +227,8 @@ impl Panel {
                     .default_value(initial_launcher.to_string_lossy().into_owned())
             }),
             launchers,
+            detected_accounts: Vec::new(),
+            detected_servers: Vec::new(),
             ollama_models: Vec::new(),
             ollama_running: None,
             pulling_model: false,
@@ -245,6 +250,7 @@ impl Panel {
         panel.refresh_ollama(cx);
         if !panel.launchers.is_empty() {
             panel.find_instances(cx);
+            panel.refresh_horizon_context(cx);
         }
         if !panel.settings.server_addr.trim().is_empty() && panel.settings.server_token.is_some() {
             panel.connect_server(cx);
@@ -298,6 +304,10 @@ impl Panel {
                     };
                 }
                 ResultEvent::Instances(Err(error)) => self.status = error,
+                ResultEvent::HorizonContext(accounts, servers) => {
+                    self.detected_accounts = accounts;
+                    self.detected_servers = servers;
+                }
                 ResultEvent::OllamaModels(Ok(models)) => {
                     self.ollama_running = Some(true);
                     self.ollama_models = models;
@@ -530,6 +540,17 @@ impl Panel {
         self.find_instances(cx);
     }
 
+    fn refresh_horizon_context(&mut self, cx: &mut Context<Self>) {
+        self.launchers = detect_launchers();
+        let launchers = self.launchers.clone();
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            let (accounts, servers) = detect_accounts_and_servers(&launchers);
+            let _ = sender.send(ResultEvent::HorizonContext(accounts, servers));
+        });
+        cx.notify();
+    }
+
     fn find_instances(&mut self, cx: &mut Context<Self>) {
         self.launchers = detect_launchers();
         let launcher = PathBuf::from(self.launcher.read(cx).value().trim());
@@ -541,34 +562,12 @@ impl Panel {
         cx.notify();
     }
 
-    fn install_mod(&mut self, cx: &mut Context<Self>) {
-        let Some(selected) = self
-            .instance
-            .as_ref()
-            .and_then(|id| self.instances.iter().find(|item| &item.id == id))
-            .cloned()
-        else {
-            self.status = "Scan and select a compatible Horizon instance first.".into();
-            cx.notify();
-            return;
-        };
-        let sender = self.sender.clone();
-        self.status = format!("Installing Player 2 NPC mod into {}…", selected.name);
-        std::thread::spawn(move || {
-            let _ = sender.send(ResultEvent::ModInstalled(install_mod_to_instance(
-                &selected,
-            )));
-        });
-        cx.notify();
-    }
-
     fn open_launcher(&mut self, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(MOD_URL.to_owned()));
         let launcher = self.launcher.read(cx).value();
         self.status = if Command::new(launcher.trim()).spawn().is_ok() {
-            "Opened Horizon Launcher. Join your server (no client mod needed) and run /companion link."
+            "Opened Horizon Launcher. Join your server (no client mod needed) and click Connect."
         } else {
-            "Open Horizon Launcher, join your server (no client mod needed), and run /companion link."
+            "Open Horizon Launcher, join your server (no client mod needed), and click Connect."
         }
         .into();
         cx.notify();
@@ -879,7 +878,85 @@ impl Panel {
                         Tag::secondary().small().child(link_label)
                     }),
             )
+            .when(!self.detected_servers.is_empty(), |c| {
+                let current_addr = self.server_addr.read(cx).value().trim().to_string();
+                c.child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Detected Horizon Servers (click to fill):"),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    button(
+                                        "srv-local",
+                                        "127.0.0.1 (This PC)",
+                                        current_addr == "127.0.0.1",
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.server_addr.update(cx, |input, cx| {
+                                            input.set_value("127.0.0.1".to_owned(), window, cx)
+                                        });
+                                        cx.notify();
+                                    })),
+                                )
+                                .children(self.detected_servers.iter().enumerate().map(
+                                    |(idx, srv)| {
+                                        let addr = srv.address.clone();
+                                        let label = format!("{} ({})", srv.address, srv.launcher);
+                                        let selected = current_addr == addr;
+                                        button(("detected-srv", idx), label, selected).on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.server_addr.update(cx, |input, cx| {
+                                                    input.set_value(addr.clone(), window, cx)
+                                                });
+                                                cx.notify();
+                                            }),
+                                        )
+                                    },
+                                )),
+                        ),
+                )
+            })
             .child(Input::new(&self.server_addr))
+            .when(!self.detected_accounts.is_empty(), |c| {
+                let current_user = self.link_code.read(cx).value().trim().to_string();
+                c.child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Logged-in Horizon Players (click to fill):"),
+                        )
+                        .child(h_flex().gap_2().flex_wrap().children(
+                            self.detected_accounts.iter().enumerate().map(|(idx, acc)| {
+                                let uname = acc.name.clone();
+                                let label = format!("{} ({})", acc.name, acc.launcher);
+                                let selected = current_user.eq_ignore_ascii_case(&uname);
+                                button(("detected-acc", idx), label, selected).on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.link_code.update(cx, |input, cx| {
+                                            input.set_value(uname.clone(), window, cx)
+                                        });
+                                        cx.notify();
+                                    },
+                                ))
+                            }),
+                        )),
+                )
+            })
             .child(Input::new(&self.link_code))
             .child(
                 div()
@@ -892,6 +969,13 @@ impl Panel {
                                 .on_click(cx.listener(|this, _, _, cx| this.connect_server(cx))),
                         )
                     })
+                    .child(
+                        button("rescan-horizon", "Rescan Horizon", false).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.refresh_horizon_context(cx);
+                            },
+                        )),
+                    )
                     .when(connected || self.server_connecting, |row| {
                         row.child(
                             button("disconnect-server", "Disconnect", false)

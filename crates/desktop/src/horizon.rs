@@ -42,6 +42,20 @@ pub struct HorizonInstance {
     pub mod_installed: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HorizonAccount {
+    pub name: String,
+    pub selected: bool,
+    pub launcher: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HorizonServer {
+    pub name: String,
+    pub address: String,
+    pub launcher: &'static str,
+}
+
 pub fn is_compatible_version(version: &str) -> bool {
     version == HORIZON_BUILD
         || version
@@ -331,6 +345,102 @@ fn find_local_hmod() -> Option<PathBuf> {
     dev.is_file().then(|| dev.to_path_buf())
 }
 
+pub fn detect_accounts_and_servers(
+    launchers: &[DetectedLauncher],
+) -> (Vec<HorizonAccount>, Vec<HorizonServer>) {
+    let mut accounts = Vec::new();
+    let mut servers = Vec::new();
+    let mut seen_accounts = HashSet::new();
+    let mut seen_servers = HashSet::new();
+
+    for launcher in launchers {
+        let label = launcher.kind.label();
+        if let Ok(output) = Command::new(&launcher.path)
+            .args(["--json", "account"])
+            .output()
+            && output.status.success()
+        {
+            for account in parse_accounts_json(&output.stdout, label) {
+                if seen_accounts.insert(account.name.to_ascii_lowercase()) {
+                    accounts.push(account);
+                }
+            }
+        }
+        if let Ok(output) = Command::new(&launcher.path)
+            .args(["--json", "multiplayer", "list"])
+            .output()
+            && output.status.success()
+        {
+            for server in parse_servers_json(&output.stdout, label) {
+                if seen_servers.insert(server.address.to_ascii_lowercase()) {
+                    servers.push(server);
+                }
+            }
+        }
+    }
+
+    (accounts, servers)
+}
+
+fn parse_accounts_json(bytes: &[u8], launcher: &'static str) -> Vec<HorizonAccount> {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for key in ["accounts", "offline"] {
+        if let Some(list) = value.get(key).and_then(Value::as_array) {
+            for item in list {
+                let Some(name) = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .or_else(|| item.get("username").and_then(Value::as_str))
+                    .or_else(|| item.pointer("/profile/name").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let selected = item
+                    .get("selected")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                out.push(HorizonAccount {
+                    name: name.to_owned(),
+                    selected,
+                    launcher,
+                });
+            }
+        }
+    }
+    out.sort_by_key(|a| !a.selected);
+    out
+}
+
+fn parse_servers_json(bytes: &[u8], launcher: &'static str) -> Vec<HorizonServer> {
+    let Ok(list) = serde_json::from_slice::<Vec<Value>>(bytes) else {
+        return Vec::new();
+    };
+    list.into_iter()
+        .filter_map(|item| {
+            let address = item.get("address").and_then(Value::as_str)?.trim();
+            if address.is_empty() {
+                return None;
+            }
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(address);
+            Some(HorizonServer {
+                name: name.to_owned(),
+                address: address.to_owned(),
+                launcher,
+            })
+        })
+        .collect()
+}
+
 pub fn open_url(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let status = Command::new("cmd").args(["/C", "start", "", url]).spawn();
@@ -354,5 +464,21 @@ mod tests {
         assert!(is_compatible_version("native-7ec3f5b-f6c52ddf67ed"));
         assert!(!is_compatible_version("native-7ec3f5b-"));
         assert!(!is_compatible_version("nightly-2026-12-01-abcdef1"));
+    }
+
+    #[test]
+    fn parses_horizon_accounts_and_servers_json() {
+        let accounts_json = br#"{"accounts":[{"username":"mimikyu","selected":false}],"offline":[{"name":"radcolor","selected":true}]}"#;
+        let accounts = parse_accounts_json(accounts_json, "Horizon Free");
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0].name, "radcolor");
+        assert!(accounts[0].selected);
+        assert_eq!(accounts[1].name, "mimikyu");
+
+        let servers_json =
+            br#"[{"name":"Creative","address":"rails-tomatoes.tun.ply.gg","icon":true}]"#;
+        let servers = parse_servers_json(servers_json, "Horizon Free");
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].address, "rails-tomatoes.tun.ply.gg");
     }
 }
