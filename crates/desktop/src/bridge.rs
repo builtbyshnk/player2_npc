@@ -824,7 +824,78 @@ fn is_ptt_key_pressed(key: &str) -> bool {
     unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+fn is_ptt_key_pressed(key: &str) -> bool {
+    use std::ffi::{c_char, c_int, c_ulong, c_void};
+    use std::sync::OnceLock;
+
+    struct X11 {
+        display: *mut c_void,
+        keysym_to_keycode: unsafe extern "C" fn(*mut c_void, c_ulong) -> u8,
+        query_keymap: unsafe extern "C" fn(*mut c_void, *mut [u8; 32]) -> c_int,
+    }
+    unsafe impl Send for X11 {}
+    unsafe impl Sync for X11 {}
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    static X11_HANDLE: OnceLock<Option<X11>> = OnceLock::new();
+    let Some(x11) = X11_HANDLE
+        .get_or_init(|| unsafe {
+            let lib = dlopen(c"libX11.so.6".as_ptr(), 2 /* RTLD_NOW */);
+            if lib.is_null() {
+                return None;
+            }
+            let open_ptr = dlsym(lib, c"XOpenDisplay".as_ptr());
+            let keycode_ptr = dlsym(lib, c"XKeysymToKeycode".as_ptr());
+            let query_ptr = dlsym(lib, c"XQueryKeymap".as_ptr());
+            if open_ptr.is_null() || keycode_ptr.is_null() || query_ptr.is_null() {
+                return None;
+            }
+            let open_display: unsafe extern "C" fn(*const c_char) -> *mut c_void =
+                std::mem::transmute(open_ptr);
+            let display = open_display(std::ptr::null());
+            if display.is_null() {
+                return None;
+            }
+            Some(X11 {
+                display,
+                keysym_to_keycode: std::mem::transmute(keycode_ptr),
+                query_keymap: std::mem::transmute(query_ptr),
+            })
+        })
+        .as_ref()
+    else {
+        return false;
+    };
+
+    let Some(ch) = key
+        .strip_prefix("key.keyboard.")
+        .and_then(|s| s.bytes().next())
+    else {
+        return false;
+    };
+    let keysym: c_ulong = match ch {
+        b'a'..=b'z' | b'0'..=b'9' => c_ulong::from(ch),
+        _ => return false,
+    };
+    unsafe {
+        let keycode = (x11.keysym_to_keycode)(x11.display, keysym);
+        if keycode == 0 {
+            return false;
+        }
+        let mut keys = [0u8; 32];
+        (x11.query_keymap)(x11.display, &mut keys);
+        let byte = usize::from(keycode / 8);
+        let bit = keycode % 8;
+        byte < keys.len() && (keys[byte] & (1 << bit)) != 0
+    }
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
 fn is_ptt_key_pressed(_: &str) -> bool {
     false
 }
