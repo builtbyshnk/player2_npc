@@ -13,7 +13,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Root, Sizable as _, Theme, ThemeMode, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Root, Sizable as _, Theme, ThemeMode, TitleBar, h_flex, v_flex,
+};
 use gpui_kit::{prelude::*, *};
 use horizon::{
     DetectedLauncher, HORIZON_BUILD, HorizonAccount, HorizonInstance, HorizonServer,
@@ -67,11 +69,7 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_decorations: Some(WindowDecorations::Client),
-                    titlebar: Some(TitlebarOptions {
-                        title: None,
-                        appears_transparent: true,
-                        ..Default::default()
-                    }),
+                    titlebar: Some(TitleBar::title_bar_options()),
                     ..Default::default()
                 },
                 cx,
@@ -1112,70 +1110,32 @@ impl Render for Panel {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(
-                h_flex()
-                    .id("custom-titlebar")
-                    .w_full()
-                    .h(px(40.))
-                    .flex_shrink_0()
-                    .items_center()
-                    .justify_between()
-                    .px_4()
-                    .bg(cx.theme().sidebar)
-                    .border_b_1()
-                    .border_color(border)
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Player 2 NPC"),
-                            )
-                            .child(badge("AI", state.ready))
-                            .child(badge("Server", state.connected > 0)),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(
-                                div()
-                                    .id("win-min")
-                                    .window_control_area(WindowControlArea::Min)
-                                    .w(px(28.))
-                                    .h(px(26.))
-                                    .rounded_md()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_sm()
-                                    .text_color(muted)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(cx.theme().secondary).text_color(cx.theme().foreground))
-                                    .on_click(|_, window, _| window.minimize_window())
-                                    .child("—"),
-                            )
-                            .child(
-                                div()
-                                    .id("win-close")
-                                    .window_control_area(WindowControlArea::Close)
-                                    .w(px(28.))
-                                    .h(px(26.))
-                                    .rounded_md()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_sm()
-                                    .text_color(muted)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(cx.theme().danger).text_color(cx.theme().danger_foreground))
-                                    .on_click(|_, window, _| window.remove_window())
-                                    .child("✕"),
-                            ),
-                    ),
+                TitleBar::new().child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .pr_3()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Player 2 NPC"),
+                                )
+                                .child(Tag::secondary().small().child("No Client Mod")),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(badge("AI", state.ready))
+                                .child(badge("Server", state.connected > 0)),
+                        ),
+                ),
             )
             .child(
                 h_flex()
