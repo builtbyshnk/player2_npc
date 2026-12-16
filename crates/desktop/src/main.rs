@@ -13,9 +13,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{
-    ActiveTheme as _, Root, Sizable as _, Theme, ThemeMode, TitleBar, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Root, Sizable as _, Theme, ThemeMode, h_flex, v_flex};
 use gpui_kit::{prelude::*, *};
 use horizon::{
     DetectedLauncher, HORIZON_BUILD, HorizonAccount, HorizonInstance, HorizonServer,
@@ -64,11 +62,16 @@ fn main() {
             let active_voice_tx: Arc<Mutex<Option<mpsc::Sender<VoiceCommand>>>> =
                 Arc::new(Mutex::new(None));
             let panel_voice_tx = active_voice_tx.clone();
-            let bounds = Bounds::centered(None, size(px(1120.), px(760.)), cx);
+            let bounds = Bounds::centered(None, size(px(1060.), px(720.)), cx);
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitleBar::title_bar_options()),
+                    window_decorations: Some(WindowDecorations::Client),
+                    titlebar: Some(TitlebarOptions {
+                        title: None,
+                        appears_transparent: true,
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
                 cx,
@@ -142,6 +145,7 @@ struct Panel {
     ollama_running: Option<bool>,
     pulling_model: bool,
     talking: bool,
+    show_ai_setup: bool,
     server_connecting: bool,
     voice_tx: Option<mpsc::Sender<VoiceCommand>>,
     active_voice_tx: Arc<Mutex<Option<mpsc::Sender<VoiceCommand>>>>,
@@ -233,6 +237,7 @@ impl Panel {
             ollama_running: None,
             pulling_model: false,
             talking: false,
+            show_ai_setup: false,
             server_connecting: false,
             voice_tx: None,
             active_voice_tx,
@@ -277,9 +282,12 @@ impl Panel {
                     if live.generation == generation {
                         live.ready = result.is_ok();
                         live.generation += 1;
-                        self.status = result
-                            .err()
-                            .unwrap_or_else(|| "Provider ready. Join your Horizon server.".into());
+                        if result.is_ok() {
+                            self.show_ai_setup = false;
+                        }
+                        self.status = result.err().unwrap_or_else(|| {
+                            "Provider ready. Connect to your Horizon server.".into()
+                        });
                     }
                 }
                 ResultEvent::Status(status) => self.status = status,
@@ -878,7 +886,7 @@ impl Panel {
                         Tag::secondary().small().child(link_label)
                     }),
             )
-            .when(!self.detected_servers.is_empty(), |c| {
+            .when(!connected && !self.detected_servers.is_empty(), |c| {
                 let current_addr = self.server_addr.read(cx).value().trim().to_string();
                 c.child(
                     v_flex()
@@ -901,12 +909,14 @@ impl Panel {
                                         "127.0.0.1 (This PC)",
                                         current_addr == "127.0.0.1",
                                     )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.server_addr.update(cx, |input, cx| {
-                                            input.set_value("127.0.0.1".to_owned(), window, cx)
-                                        });
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.server_addr.update(cx, |input, cx| {
+                                                input.set_value("127.0.0.1".to_owned(), window, cx)
+                                            });
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                                 .children(self.detected_servers.iter().enumerate().map(
                                     |(idx, srv)| {
@@ -926,8 +936,8 @@ impl Panel {
                         ),
                 )
             })
-            .child(Input::new(&self.server_addr))
-            .when(!self.detected_accounts.is_empty(), |c| {
+            .when(!connected, |c| c.child(Input::new(&self.server_addr)))
+            .when(!connected && !self.detected_accounts.is_empty(), |c| {
                 let current_user = self.link_code.read(cx).value().trim().to_string();
                 c.child(
                     v_flex()
@@ -945,42 +955,40 @@ impl Panel {
                                 let uname = acc.name.clone();
                                 let label = format!("{} ({})", acc.name, acc.launcher);
                                 let selected = current_user.eq_ignore_ascii_case(&uname);
-                                button(("detected-acc", idx), label, selected).on_click(cx.listener(
-                                    move |this, _, window, cx| {
+                                button(("detected-acc", idx), label, selected).on_click(
+                                    cx.listener(move |this, _, window, cx| {
                                         this.link_code.update(cx, |input, cx| {
                                             input.set_value(uname.clone(), window, cx)
                                         });
                                         cx.notify();
-                                    },
-                                ))
+                                    }),
+                                )
                             }),
                         )),
                 )
             })
-            .child(Input::new(&self.link_code))
+            .when(!connected, |c| c.child(Input::new(&self.link_code)))
             .child(
-                div()
-                    .flex()
-                    .gap_2()
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_3()
                     .flex_wrap()
                     .when(!connected && !self.server_connecting, |row| {
                         row.child(
-                            button("connect-server", "Connect", true)
+                            Button::new("connect-server")
+                                .label("Connect")
+                                .primary()
                                 .on_click(cx.listener(|this, _, _, cx| this.connect_server(cx))),
                         )
                     })
-                    .child(
-                        button("rescan-horizon", "Rescan Horizon", false).on_click(cx.listener(
-                            |this, _, _, cx| {
+                    .when(!connected, |row| {
+                        row.child(button("rescan-horizon", "Rescan Horizon", false).on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.refresh_horizon_context(cx);
-                            },
-                        )),
-                    )
-                    .when(connected || self.server_connecting, |row| {
-                        row.child(
-                            button("disconnect-server", "Disconnect", false)
-                                .on_click(cx.listener(|this, _, _, cx| this.disconnect_server(cx))),
-                        )
+                            }),
+                        ))
                     })
                     .when(connected, |row| {
                         let talk_label = if self.talking {
@@ -988,34 +996,44 @@ impl Panel {
                         } else {
                             "Click to Talk"
                         };
+                        let talk_btn = Button::new("talk-now").label(talk_label);
+                        let talk_btn = if self.talking {
+                            talk_btn.danger()
+                        } else {
+                            talk_btn.primary()
+                        };
                         row.child(
-                            button("talk-now", talk_label, self.talking)
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_talk(cx))),
+                            talk_btn.on_click(cx.listener(|this, _, _, cx| this.toggle_talk(cx))),
                         )
                         .child(
-                            button(
-                                "quick-speak",
-                                if self.settings.speak {
-                                    "Speak Replies: ON"
-                                } else {
-                                    "Speak Replies: OFF"
-                                },
-                                self.settings.speak,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.speak = !this.settings.speak;
-                                this.save_settings_to_disk();
-                                cx.notify();
-                            })),
+                            Switch::new("quick-speak")
+                                .checked(self.settings.speak)
+                                .label("Speak replies")
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    this.settings.speak = *checked;
+                                    this.save_settings_to_disk();
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(connected || self.server_connecting, |row| {
+                        row.child(
+                            Button::new("disconnect-server")
+                                .label("Disconnect")
+                                .outline()
+                                .small()
+                                .on_click(cx.listener(|this, _, _, cx| this.disconnect_server(cx))),
                         )
                     }),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("Friends join with vanilla Official or Free Horizon (no client mod). Enter the server address and your Minecraft username, then click Connect."),
-            )
+            .when(!connected, |c| {
+                c.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Join with vanilla Official or Free Horizon, then click Connect."),
+                )
+            })
     }
 
     fn render_horizon_card(&self, cx: &mut Context<Self>) -> Div {
@@ -1094,32 +1112,70 @@ impl Render for Panel {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(
-                TitleBar::new().child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .pr_3()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("Player 2 NPC"),
-                                )
-                                .child(Tag::secondary().small().child("No Client Mod")),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(badge("AI", state.ready))
-                                .child(badge("Server", state.connected > 0)),
-                        ),
-                ),
+                h_flex()
+                    .id("custom-titlebar")
+                    .w_full()
+                    .h(px(40.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .bg(cx.theme().sidebar)
+                    .border_b_1()
+                    .border_color(border)
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Player 2 NPC"),
+                            )
+                            .child(badge("AI", state.ready))
+                            .child(badge("Server", state.connected > 0)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id("win-min")
+                                    .window_control_area(WindowControlArea::Min)
+                                    .w(px(28.))
+                                    .h(px(26.))
+                                    .rounded_md()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().secondary).text_color(cx.theme().foreground))
+                                    .on_click(|_, window, _| window.minimize_window())
+                                    .child("—"),
+                            )
+                            .child(
+                                div()
+                                    .id("win-close")
+                                    .window_control_area(WindowControlArea::Close)
+                                    .w(px(28.))
+                                    .h(px(26.))
+                                    .rounded_md()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().danger).text_color(cx.theme().danger_foreground))
+                                    .on_click(|_, window, _| window.remove_window())
+                                    .child("✕"),
+                            ),
+                    ),
             )
             .child(
                 h_flex()
@@ -1237,18 +1293,85 @@ impl Render for Panel {
                                     .child(div().text_sm().text_color(muted).child(subtitle)),
                             )
                             .when(page == Page::Home, |content| {
+                                let ai_collapsed = state.ready && !self.show_ai_setup;
+                                let ai_summary = match self.settings.backend {
+                                    Backend::Groq => format!("Groq • {}", self.settings.groq_model),
+                                    Backend::Ollama => format!("Ollama • {}", self.settings.ollama_model),
+                                };
                                 if state.connected > 0 {
                                     content
                                         .child(self.render_server_card(&state, cx))
                                         .child(
                                             card(cx)
-                                                .child(section("Quick Voice Tips", cx))
-                                                .child(div().w_full().min_w_0().text_sm().text_color(muted).child(format!("Hold '{ptt_key}' in-game or use 'Click to Talk' above. Try saying: \"Follow me\", \"Defend me\", \"Give me 10 cobblestone\", or \"What are you carrying?\""))),
+                                                .child(section("Voice Commands", cx))
+                                                .child(div().w_full().min_w_0().text_sm().text_color(muted).child(format!("Hold '{ptt_key}' in-game or use 'Click to Talk'. Try: \"Follow me\", \"Defend me\", \"Give me 10 cobblestone\", or \"What are you carrying?\""))),
                                         )
-                                        .child(self.render_provider_card(cx))
+                                        .when(ai_collapsed, |c| {
+                                            c.child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .p_4()
+                                                    .rounded_lg()
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .bg(cx.theme().group_box)
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .items_center()
+                                                            .child(Tag::success().small().child("AI Ready"))
+                                                            .child(div().text_sm().text_color(muted).child(ai_summary.clone())),
+                                                    )
+                                                    .child(
+                                                        Button::new("toggle-ai")
+                                                            .label("Edit AI")
+                                                            .outline()
+                                                            .small()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.show_ai_setup = true;
+                                                                cx.notify();
+                                                            })),
+                                                    ),
+                                            )
+                                        })
+                                        .when(!ai_collapsed, |c| c.child(self.render_provider_card(cx)))
                                 } else {
                                     content
-                                        .child(self.render_provider_card(cx))
+                                        .when(ai_collapsed, |c| {
+                                            c.child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .p_4()
+                                                    .rounded_lg()
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .bg(cx.theme().group_box)
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .items_center()
+                                                            .child(Tag::success().small().child("AI Ready"))
+                                                            .child(div().text_sm().text_color(muted).child(ai_summary.clone())),
+                                                    )
+                                                    .child(
+                                                        Button::new("toggle-ai")
+                                                            .label("Edit AI")
+                                                            .outline()
+                                                            .small()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.show_ai_setup = true;
+                                                                cx.notify();
+                                                            })),
+                                                    ),
+                                            )
+                                        })
+                                        .when(!ai_collapsed, |c| c.child(self.render_provider_card(cx)))
                                         .child(self.render_server_card(&state, cx))
                                 }
                             })
