@@ -110,11 +110,9 @@ enum ResultEvent {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
-    QuickSetup,
+    Home,
     Companion,
-    Provider,
-    Voice,
-    Horizon,
+    Settings,
 }
 
 struct Panel {
@@ -179,7 +177,7 @@ impl Panel {
             .unwrap_or_else(default_launcher_path);
         let groq_saved = groq_key_present();
         let mut panel = Self {
-            page: Page::QuickSetup,
+            page: Page::Home,
             shared,
             directory,
             bridge_ok: bridge.is_ok(),
@@ -932,10 +930,6 @@ impl Panel {
     fn render_horizon_card(&self, cx: &mut Context<Self>) -> Div {
         let muted = rgb(0x9aacc0);
         let current_launcher = self.launcher.read(cx).value().trim().to_string();
-        let selected_instance = self
-            .instance
-            .as_ref()
-            .and_then(|id| self.instances.iter().find(|item| &item.id == id));
 
         card()
             .child(
@@ -943,7 +937,7 @@ impl Panel {
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(0xd0e5f7))
-                    .child("2. Connect Horizon Launcher (Official or Free)"),
+                    .child("Horizon Launcher (Optional)"),
             )
             .when(!self.launchers.is_empty(), |c| {
                 c.child(div().flex().gap_2().flex_wrap().children(
@@ -960,55 +954,16 @@ impl Panel {
             })
             .child(Input::new(&self.launcher))
             .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        button("find", "Scan Instances", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.find_instances(cx))),
-                    )
-                    .child(
-                        button(
-                            "install-mod",
-                            if selected_instance.is_some_and(|i| i.mod_installed) {
-                                "Reinstall Mod"
-                            } else {
-                                "Install Mod (1-Click)"
-                            },
-                            selected_instance.is_some_and(|i| !i.mod_installed),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.install_mod(cx))),
-                    )
-                    .child(
-                        button("open", "Open Horizon Launcher", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_launcher(cx))),
-                    ),
+                div().flex().gap_2().flex_wrap().child(
+                    button("open", "Open Horizon Launcher", false)
+                        .on_click(cx.listener(|this, _, _, cx| this.open_launcher(cx))),
+                ),
             )
-            .child(div().flex().flex_wrap().gap_2().children(
-                self.instances.iter().enumerate().map(|(index, item)| {
-                    let id = item.id.clone();
-                    let label = if item.mod_installed {
-                        format!("{}  •  Mod installed", item.name)
-                    } else {
-                        format!("{}  •  Needs mod", item.name)
-                    };
-                    button(
-                        ("instance", index),
-                        label,
-                        self.instance.as_ref() == Some(&item.id),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.instance = Some(id.clone());
-                        cx.notify();
-                    }))
-                }),
-            ))
             .child(
                 div()
                     .text_xs()
                     .text_color(muted)
-                    .child(format!("Supported Horizon build: {HORIZON_BUILD}")),
+                    .child("Players join with vanilla Official Horizon or Horizon Free — no client mod needed."),
             )
     }
 }
@@ -1027,115 +982,99 @@ impl Render for Panel {
         };
         let page = self.page;
         let (title, subtitle) = match page {
-            Page::QuickSetup => (
-                "Quick Setup",
-                "Set up your AI key or Ollama, install the mod in Official or Free Horizon, and play.",
+            Page::Home => (
+                "Play with Your Companion",
+                "Connect your AI, join your Horizon server, and talk to your companion.",
             ),
             Page::Companion => (
-                "Customize Your Companion",
-                "Create and personalize your AI teammate for Horizon.",
+                "Customize Companion",
+                "Personalize your AI teammate's name and preview.",
             ),
-            Page::Provider => (
-                "AI Provider",
-                "Choose how your companion thinks and responds.",
-            ),
-            Page::Voice => ("Voice", "Set up your microphone and push-to-talk."),
-            Page::Horizon => (
-                "Horizon Setup",
-                "Connect your launcher and summon your companion.",
+            Page::Settings => (
+                "Voice & Launcher Settings",
+                "Configure your microphone, push-to-talk key, and Horizon Launcher.",
             ),
         };
+        let ptt_key = self.keybind.read(cx).value().trim().to_ascii_uppercase();
         div().id("app").font_family("Lexend").size_full().flex().bg(rgb(0x11111f)).text_color(rgb(0xf6f5ff))
-            .child(div().w(px(235.)).h_full().flex_shrink_0().p_5().flex().flex_col().gap_3().bg(rgb(0x151423)).border_r_1().border_color(rgb(0x302b45))
+            .child(div().w(px(220.)).h_full().flex_shrink_0().p_5().flex().flex_col().gap_3().bg(rgb(0x151423)).border_r_1().border_color(rgb(0x302b45))
                 .child(div().mt_4().mb_6().flex().flex_col().gap_1()
                     .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Player 2 NPC"))
                     .child(div().text_sm().text_color(rgb(0xaaa7c2)).child("AI teammate for Horizon")))
                 .children([
-                    (Page::QuickSetup, "Quick Setup"),
+                    (Page::Home, "Play"),
                     (Page::Companion, "Companion"),
-                    (Page::Provider, "AI Provider"),
-                    (Page::Voice, "Voice"),
-                    (Page::Horizon, "Horizon Setup"),
+                    (Page::Settings, "Settings"),
                 ].into_iter().enumerate().map(|(index, (target, label))| {
                     button(("nav", index), label, page == target).on_click(cx.listener(move |this, _, _, cx| { this.page = target; cx.notify(); }))
                 }))
                 .child(div().flex_1())
-                .child(div().text_sm().text_color(rgb(0xaaa7c2)).child("HORIZON  •  DEDICATED SERVER")))
-            .child(div().id("content").flex_1().h_full().overflow_y_scroll().p_6().flex().flex_col().gap_5()
-                .child(div().flex().gap_3().text_sm().flex_wrap()
-                    .child(badge(if self.bridge_ok { "App  •  Running" } else { "App  •  Unavailable" }, self.bridge_ok, green))
-                    .child(badge(if state.ready { "AI Provider  •  Ready" } else { "AI Provider  •  Needs Setup" }, state.ready, green))
+                .child(div().text_xs().text_color(rgb(0xaaa7c2)).child("NO CLIENT MOD NEEDED")))
+            .child(div().id("content").flex_1().h_full().overflow_y_scroll().p_6().flex().flex_col().gap_4()
+                .child(div().flex().gap_2().text_xs().flex_wrap()
+                    .child(badge(if state.ready { "AI  •  Ready" } else { "AI  •  Needs Setup" }, state.ready, green))
                     .child(badge(if state.connected > 0 { "Server  •  Connected" } else { "Server  •  Offline" }, state.connected > 0, green))
                     .child(badge(if self.talking { "Voice  •  Listening…" } else if self.settings.voice { "Voice  •  Ready" } else { "Voice  •  Click to Talk" }, self.talking || self.settings.voice, green)))
                 .child(div().px_3().py_2().rounded_md().bg(rgb(0x1b2436)).border_1().border_color(rgb(0x2c3b57)).text_sm().text_color(rgb(0xd0e5f7)).child(format!("Live Status: {}", self.status)))
-                .child(div().h(px(1.)).bg(rgb(0x302b45)))
                 .child(div().flex().flex_col().gap_1()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xc084fc)).child(match page { Page::QuickSetup => "Start Here", Page::Companion => "Companion", Page::Provider => "Connection", Page::Voice => "Audio", Page::Horizon => "Setup" }))
-                    .child(div().text_3xl().font_weight(FontWeight::BOLD).child(title))
+                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child(title))
                     .child(div().text_sm().text_color(muted).child(subtitle)))
-                .when(page == Page::QuickSetup, |content| content
-                    .child(self.render_provider_card(cx))
-                    .child(self.render_server_card(&state, cx))
-                    .child(card().child(section("3. Talk & Play in Horizon"))
-                        .child(div().text_sm().text_color(muted).child("Join your server in Official or Free Horizon (no mod needed on your client), click Connect above, run /companion summon, and click 'Click to Talk' (or hold your Push-to-Talk key on Windows)."))
-                        .child("/companion summon")))
+                .when(page == Page::Home, |content| {
+                    if state.connected > 0 {
+                        content
+                            .child(self.render_server_card(&state, cx))
+                            .child(card().child(section("Quick Voice Tips"))
+                                .child(div().text_sm().text_color(muted).child(format!("Hold '{ptt_key}' in-game or use 'Click to Talk' above. Try saying: \"Follow me\", \"Defend me\", \"Give me 10 cobblestone\", or \"What are you carrying?\""))))
+                            .child(self.render_provider_card(cx))
+                    } else {
+                        content
+                            .child(self.render_provider_card(cx))
+                            .child(self.render_server_card(&state, cx))
+                    }
+                })
                 .when(page == Page::Companion, |content| content.child(div().flex().gap_5().items_start()
                     .child(div().flex_1().child(companion_preview(&self.settings.companion_skin, self.companion_name.read(cx).value().to_string())))
                     .child(div().flex_1().flex().flex_col().gap_4()
-            .child(card().child(section("Companion Name"))
-                .child(Input::new(&self.companion_name))
-                .child(div().flex().gap_2().children([("teal", "Teal"), ("coral", "Coral"), ("violet", "Violet")].into_iter().map(|(skin, label)| {
-                    button(skin, label, self.settings.companion_skin == skin).on_click(cx.listener(move |this, _, _, cx| { this.settings.companion_skin = skin.into(); cx.notify(); }))
-                })))
-                .child(div().text_xs().text_color(muted).child("Click Save changes to update your companion's name live in-game (skin colors are a desktop preview).")))
-                        .child(card().child(section("/companion summon"))
-                            .child(div().text_sm().text_color(muted).child("Summon your AI companion in Horizon after the mod is connected.")))
+                        .child(card().child(section("Companion Name & Preview"))
+                            .child(Input::new(&self.companion_name))
+                            .child(div().flex().gap_2().children([("teal", "Teal"), ("coral", "Coral"), ("violet", "Violet")].into_iter().map(|(skin, label)| {
+                                button(skin, label, self.settings.companion_skin == skin).on_click(cx.listener(move |this, _, _, cx| { this.settings.companion_skin = skin.into(); cx.notify(); }))
+                            })))
+                            .child(div().text_xs().text_color(muted).child("Click Save changes to update your companion's name live in-game.")))
                         .child(button("save-companion", "Save changes", true).on_click(cx.listener(|this, _, window, cx| this.save_companion(window, cx)))))))
-                .when(page == Page::Horizon, |content| content
-                    .child(self.render_server_card(&state, cx))
-                    .child(self.render_horizon_card(cx))
-                    .child(card().child(section("Connection help"))
-                        .child(div().text_sm().text_color(muted).child("Only the server needs the Player 2 NPC mod. Players can join with vanilla Official Horizon or Horizon Free, run /companion link in chat, and connect this app directly to the server.")))
-                    .child(card().child(section("In Horizon"))
-                        .child("/companion link")
-                        .child("/companion summon")
-                        .child("/companion inventory")))
-                .when(page == Page::Provider, |content| content
-                    .child(self.render_provider_card(cx)))
-                .when(page == Page::Voice, |content| content
-            .child(card().child(section("Voice"))
-                .child(div().flex().gap_2().flex_wrap()
-                    .child(button("voice", "Push-to-talk", self.settings.voice).on_click(cx.listener(|this, _, _, cx| { this.settings.voice = !this.settings.voice; cx.notify(); })))
-                    .child(button("speak", "Speak replies", self.settings.speak).on_click(cx.listener(|this, _, _, cx| { this.settings.speak = !this.settings.speak; cx.notify(); })))
-                    .child(button("refresh", "Refresh microphones", false).on_click(cx.listener(|this, _, _, cx| { this.microphones = audio::microphones(); cx.notify(); })))
-                    .child(button("test-mic", "Test microphone", false).on_click(cx.listener(|this, _, _, cx| {
-                        let name = this.settings.microphone.clone();
-                        let sender = this.sender.clone();
-                        this.status = "Speak to test your microphone…".into();
-                        std::thread::spawn(move || {
-                            let result = audio::Recording::start(name.as_deref()).and_then(|recording| {
-                                std::thread::sleep(Duration::from_millis(650));
-                                recording.finish()
-                            });
-                            let _ = sender.send(ResultEvent::Status(match result {
-                                Ok((_, peak)) if peak > 250 => "Microphone picked up audio.".into(),
-                                Ok(_) => "Microphone level is low.".into(),
-                                Err(error) => error,
-                            }));
-                        });
-                        cx.notify();
-                    }))))
-                .child(div().flex().gap_2().flex_wrap()
-                    .child(button("mic-default", "System microphone", self.settings.microphone.is_none()).on_click(cx.listener(|this, _, _, cx| { this.settings.microphone = None; cx.notify(); })))
-                    .children(self.microphones.iter().enumerate().map(|(index, mic)| {
-                        let name = mic.clone();
-                        button(("mic", index), name.clone(), self.settings.microphone.as_ref() == Some(mic))
-                            .on_click(cx.listener(move |this, _, _, cx| { this.settings.microphone = Some(name.clone()); cx.notify(); }))
-                    })))
-                .child(div().flex().items_center().gap_3().text_sm().child("Push-to-talk key").child(div().w(px(75.)).child(Input::new(&self.keybind)))))
-                .child(button("save-voice", "Save and test", true).on_click(cx.listener(|this, _, window, cx| this.save_test(window, cx))))
-                )
-                .child(div().text_sm().text_color(muted).child(self.status.clone())))
+                .when(page == Page::Settings, |content| content
+                    .child(card().child(section("Voice & Microphone"))
+                        .child(div().flex().gap_2().flex_wrap()
+                            .child(button("voice", "Push-to-talk", self.settings.voice).on_click(cx.listener(|this, _, _, cx| { this.settings.voice = !this.settings.voice; cx.notify(); })))
+                            .child(button("speak", "Speak replies", self.settings.speak).on_click(cx.listener(|this, _, _, cx| { this.settings.speak = !this.settings.speak; cx.notify(); })))
+                            .child(button("refresh", "Refresh mics", false).on_click(cx.listener(|this, _, _, cx| { this.microphones = audio::microphones(); cx.notify(); })))
+                            .child(button("test-mic", "Test mic", false).on_click(cx.listener(|this, _, _, cx| {
+                                let name = this.settings.microphone.clone();
+                                let sender = this.sender.clone();
+                                this.status = "Speak to test your microphone…".into();
+                                std::thread::spawn(move || {
+                                    let result = audio::Recording::start(name.as_deref()).and_then(|recording| {
+                                        std::thread::sleep(Duration::from_millis(650));
+                                        recording.finish()
+                                    });
+                                    let _ = sender.send(ResultEvent::Status(match result {
+                                        Ok((_, peak)) if peak > 250 => "Microphone picked up audio.".into(),
+                                        Ok(_) => "Microphone level is low.".into(),
+                                        Err(error) => error,
+                                    }));
+                                });
+                                cx.notify();
+                            }))))
+                        .child(div().flex().gap_2().flex_wrap()
+                            .child(button("mic-default", "System microphone", self.settings.microphone.is_none()).on_click(cx.listener(|this, _, _, cx| { this.settings.microphone = None; cx.notify(); })))
+                            .children(self.microphones.iter().enumerate().map(|(index, mic)| {
+                                let name = mic.clone();
+                                button(("mic", index), name.clone(), self.settings.microphone.as_ref() == Some(mic))
+                                    .on_click(cx.listener(move |this, _, _, cx| { this.settings.microphone = Some(name.clone()); cx.notify(); }))
+                            })))
+                        .child(div().flex().items_center().gap_3().text_sm().child("Push-to-talk key").child(div().w(px(75.)).child(Input::new(&self.keybind))))
+                        .child(button("save-voice", "Save & Test Settings", true).on_click(cx.listener(|this, _, window, cx| this.save_test(window, cx)))))
+                    .child(self.render_horizon_card(cx))))
     }
 }
 
