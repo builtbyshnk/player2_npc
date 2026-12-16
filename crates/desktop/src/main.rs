@@ -52,6 +52,31 @@ impl AssetSource for AppAssets {
             }
             "solar/server-bold.svg" => Some(include_bytes!("../assets/icons/server-bold.svg")),
             "solar/cpu-bolt-bold.svg" => Some(include_bytes!("../assets/icons/cpu-bolt-bold.svg")),
+            "solar/minus-square-bold.svg" => {
+                Some(include_bytes!("../assets/icons/minus-square-bold.svg"))
+            }
+            "solar/maximize-square-bold.svg" => {
+                Some(include_bytes!("../assets/icons/maximize-square-bold.svg"))
+            }
+            "solar/minimize-square-bold.svg" => {
+                Some(include_bytes!("../assets/icons/minimize-square-bold.svg"))
+            }
+            "solar/close-square-bold.svg" => {
+                Some(include_bytes!("../assets/icons/close-square-bold.svg"))
+            }
+            "companion/default-skin.png" => {
+                Some(include_bytes!("../../../mod/assets/player2_npc/textures/entity/skin.png"))
+            }
+            "companion/default-preview.png" => {
+                static DEFAULT_PREVIEW: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+                let bytes = DEFAULT_PREVIEW.get_or_init(|| {
+                    render_minecraft_skin_preview(include_bytes!(
+                        "../../../mod/assets/player2_npc/textures/entity/skin.png"
+                    ))
+                    .unwrap_or_default()
+                });
+                (!bytes.is_empty()).then_some(bytes.as_slice())
+            }
             _ => None,
         };
         if let Some(bytes) = bytes {
@@ -170,6 +195,7 @@ enum Page {
 
 struct Panel {
     page: Page,
+    page_transition_id: usize,
     shared: Shared,
     directory: Option<PathBuf>,
     bridge_ok: bool,
@@ -235,6 +261,7 @@ impl Panel {
         let groq_saved = groq_key_present();
         let mut panel = Self {
             page: Page::Home,
+            page_transition_id: 0,
             shared,
             directory,
             bridge_ok: bridge.is_ok(),
@@ -497,6 +524,97 @@ impl Panel {
             }
         }
         self.test_provider(cx);
+    }
+
+    fn browse_companion_skin(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select Companion Skin PNG".into()),
+        });
+        let directory = self.directory.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(src) = paths.into_iter().next() else {
+                return;
+            };
+            let is_png = src
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+            if !is_png {
+                let _ = this.update(cx, |this, cx| {
+                    this.status = "Please select a .png skin file.".into();
+                    cx.notify();
+                });
+                return;
+            }
+            let dest = directory
+                .as_ref()
+                .map(|dir| dir.join("companion-skin.png"))
+                .unwrap_or_else(|| src.clone());
+            if dest != src {
+                if let Some(parent) = dest.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::copy(&src, &dest).is_err() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.status = "Could not copy selected skin PNG.".into();
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+            if let Ok(raw) = std::fs::read(&dest)
+                && let Some(preview_bytes) = render_minecraft_skin_preview(&raw)
+                && let Some(dir) = &directory
+            {
+                let _ = std::fs::write(dir.join("companion-preview.png"), preview_bytes);
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.settings.companion_skin = dest.display().to_string();
+                this.status = "Companion skin updated. Click Save changes to persist.".into();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reset_companion_skin(&mut self, cx: &mut Context<Self>) {
+        if let Some(dir) = &self.directory {
+            let _ = std::fs::remove_file(dir.join("companion-skin.png"));
+            let _ = std::fs::remove_file(dir.join("companion-preview.png"));
+        }
+        self.settings.companion_skin = "default".into();
+        self.status = "Reset companion skin to default.".into();
+        cx.notify();
+    }
+
+    fn resolved_companion_skin_path(&self) -> Option<PathBuf> {
+        if let Some(dir) = &self.directory {
+            let preview = dir.join("companion-preview.png");
+            if preview.is_file() {
+                return Some(preview);
+            }
+            let cached = dir.join("companion-skin.png");
+            if cached.is_file() {
+                if let Ok(raw) = std::fs::read(&cached)
+                    && let Some(bytes) = render_minecraft_skin_preview(&raw)
+                    && std::fs::write(&preview, bytes).is_ok()
+                {
+                    return Some(preview);
+                }
+                return Some(cached);
+            }
+        }
+        let configured = PathBuf::from(&self.settings.companion_skin);
+        if configured.is_file() {
+            return Some(configured);
+        }
+        None
     }
 
     fn save_companion(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -1272,30 +1390,11 @@ impl Render for Panel {
                                         cx.stop_propagation();
                                         window.minimize_window();
                                     })
-                                    .child("─"),
-                            )
-                            .child(
-                                div()
-                                    .id("win-max")
-                                    .window_control_area(WindowControlArea::Max)
-                                    .w(px(40.))
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_sm()
-                                    .text_color(cx.theme().foreground)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(cx.theme().secondary))
-                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                        window.prevent_default();
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(|_, window, cx| {
-                                        cx.stop_propagation();
-                                        window.zoom_window();
-                                    })
-                                    .child(if window.is_maximized() { "❐" } else { "□" }),
+                                    .child(solar_icon(
+                                        "solar/minus-square-bold.svg",
+                                        px(15.),
+                                        cx.theme().foreground,
+                                    )),
                             )
                             .child(
                                 div()
@@ -1321,7 +1420,11 @@ impl Render for Panel {
                                         cx.stop_propagation();
                                         window.remove_window();
                                     })
-                                    .child("✕"),
+                                    .child(solar_icon(
+                                        "solar/close-square-bold.svg",
+                                        px(15.),
+                                        cx.theme().foreground,
+                                    )),
                             ),
                     ),
             )
@@ -1369,8 +1472,10 @@ impl Render for Panel {
                                         .justify_start()
                                         .child(
                                             h_flex()
-                                                .gap_2()
+                                                .w_full()
+                                                .gap_2p5()
                                                 .items_center()
+                                                .justify_start()
                                                 .child(solar_icon(icon_path, px(15.), icon_color))
                                                 .child(label),
                                         );
@@ -1380,18 +1485,46 @@ impl Render for Panel {
                                         btn.ghost()
                                     }
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.page = target;
-                                        cx.notify();
+                                        if this.page != target {
+                                            this.page = target;
+                                            this.page_transition_id =
+                                                this.page_transition_id.wrapping_add(1);
+                                            cx.notify();
+                                        }
                                     }))
                                 }),
                             )
                             .child(div().flex_1())
                             .child(div().h(px(1.)).w_full().bg(border))
                             .child(
-                                div()
+                                h_flex()
                                     .px_2()
+                                    .gap_2()
+                                    .items_center()
                                     .text_xs()
                                     .text_color(muted)
+                                    .child({
+                                        let dot = div()
+                                            .size(px(7.))
+                                            .rounded_full()
+                                            .bg(if state.connected > 0 {
+                                                cx.theme().green
+                                            } else {
+                                                muted
+                                            });
+                                        if state.connected == 0 {
+                                            dot.with_animation(
+                                                "server-wait-dot",
+                                                Animation::new(Duration::from_millis(1200))
+                                                    .repeat()
+                                                    .with_easing(pulsating_between(0.35, 1.0)),
+                                                |dot, delta| dot.opacity(delta),
+                                            )
+                                            .into_any_element()
+                                        } else {
+                                            dot.into_any_element()
+                                        }
+                                    })
                                     .child(if state.connected > 0 {
                                         "Connected to server"
                                     } else {
@@ -1431,26 +1564,46 @@ impl Render for Panel {
                                             .child(format!("Status: {}", self.status)),
                                     )
                                     .child(if self.talking {
-                                        Tag::danger().small().child("Listening…")
+                                        div()
+                                            .child(Tag::danger().small().child("Listening…"))
+                                            .with_animation(
+                                                "talking-pulse",
+                                                Animation::new(Duration::from_millis(900))
+                                                    .repeat()
+                                                    .with_easing(pulsating_between(0.55, 1.0)),
+                                                |el, delta| el.opacity(delta),
+                                            )
+                                            .into_any_element()
                                     } else if self.settings.voice {
-                                        Tag::success().small().child("Voice Ready")
+                                        Tag::success()
+                                            .small()
+                                            .child("Voice Ready")
+                                            .into_any_element()
                                     } else {
-                                        Tag::secondary().small().child("Click to Talk")
+                                        Tag::secondary()
+                                            .small()
+                                            .child("Click to Talk")
+                                            .into_any_element()
                                     }),
                             )
                             .child(
                                 v_flex()
                                     .w_full()
                                     .min_w_0()
-                                    .gap_1()
+                                    .gap_4()
                                     .child(
-                                        div()
-                                            .text_2xl()
-                                            .font_weight(FontWeight::BOLD)
-                                            .child(title),
+                                        v_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_2xl()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .child(title),
+                                            )
+                                            .child(div().text_sm().text_color(muted).child(subtitle)),
                                     )
-                                    .child(div().text_sm().text_color(muted).child(subtitle)),
-                            )
                             .when(page == Page::Home, |content| {
                                 let ai_collapsed = state.ready && !self.show_ai_setup;
                                 let ai_summary = match self.settings.backend {
@@ -1542,7 +1695,7 @@ impl Render for Panel {
                                         .gap_5()
                                         .items_start()
                                         .child(div().flex_1().min_w_0().child(companion_preview(
-                                            &self.settings.companion_skin,
+                                            self.resolved_companion_skin_path(),
                                             self.companion_name.read(cx).value().to_string(),
                                             cx,
                                         )))
@@ -1553,26 +1706,31 @@ impl Render for Panel {
                                                 .gap_4()
                                                 .child(
                                                     card(cx)
-                                                        .child(section("Companion Name & Preview", cx))
+                                                        .child(section("Companion Name & Skin", cx))
                                                         .child(Input::new(&self.companion_name))
-                                                        .child(h_flex().gap_2().flex_wrap().children(
-                                                            [("teal", "Teal"), ("coral", "Coral"), ("violet", "Violet")]
-                                                                .into_iter()
-                                                                .map(|(skin, label)| {
-                                                                    button(
-                                                                        skin,
-                                                                        label,
-                                                                        self.settings.companion_skin == skin,
-                                                                    )
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, _, cx| {
-                                                                            this.settings.companion_skin = skin.into();
-                                                                            cx.notify();
-                                                                        },
-                                                                    ))
-                                                                }),
-                                                        ))
-                                                        .child(div().text_xs().text_color(muted).child("Click Save changes to update your companion's name live in-game.")),
+                                                        .child(
+                                                            h_flex()
+                                                                .gap_2()
+                                                                .flex_wrap()
+                                                                .child(
+                                                                    Button::new("browse-skin")
+                                                                        .label("Browse PNG...")
+                                                                        .small()
+                                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                                            this.browse_companion_skin(cx);
+                                                                        })),
+                                                                )
+                                                                .child(
+                                                                    Button::new("reset-skin")
+                                                                        .label("Reset to Default")
+                                                                        .small()
+                                                                        .ghost()
+                                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                                            this.reset_companion_skin(cx);
+                                                                        })),
+                                                                ),
+                                                        )
+                                                        .child(div().text_xs().text_color(muted).child("Browse a 64x64 Minecraft skin PNG or click Save changes to update your companion live.")),
                                                 )
                                                 .child(
                                                     Button::new("save-companion")
@@ -1691,18 +1849,32 @@ impl Render for Panel {
                                             ),
                                     )
                                     .child(self.render_horizon_card(cx))
-                            }),
+                            })
+                            .with_animation(
+                                ("page-transition", self.page_transition_id),
+                                Animation::new(Duration::from_millis(220))
+                                    .with_easing(ease_out_quint()),
+                                |el, delta| {
+                                    el.opacity(delta)
+                                        .mt(px((1.0 - delta) * 10.0))
+                                },
+                            ),
+                        ),
                     ),
             )
     }
 }
 
-fn companion_preview(skin: &str, name: String, cx: &App) -> Div {
-    let (shirt, arms) = match skin {
-        "coral" => (0xb85d58, 0xd67b70),
-        "violet" => (0x725a9e, 0x967bbb),
-        _ => (0x367978, 0x4a9898),
-    };
+fn companion_preview(skin_path: Option<PathBuf>, name: String, cx: &App) -> Div {
+    let is_custom = skin_path.is_some();
+    let skin_image = match skin_path {
+        Some(path) => img(path),
+        None => img("companion/default-preview.png"),
+    }
+    .w(px(160.))
+    .h(px(320.))
+    .object_fit(ObjectFit::Contain);
+
     div()
         .w_full()
         .min_w_0()
@@ -1717,44 +1889,25 @@ fn companion_preview(skin: &str, name: String, cx: &App) -> Div {
         .items_center()
         .justify_between()
         .child(
-            div()
-                .self_start()
-                .child(Tag::success().small().child("LIVE PREVIEW")),
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(Tag::success().small().child("LIVE PREVIEW"))
+                .child(
+                    Tag::secondary()
+                        .small()
+                        .child(if is_custom { "Custom PNG" } else { "Default Skin" }),
+                ),
         )
         .child(
             div()
+                .flex_1()
+                .w_full()
                 .flex()
-                .flex_col()
                 .items_center()
-                .child(
-                    div()
-                        .w(px(94.))
-                        .h(px(92.))
-                        .bg(rgb(0xe5bc94))
-                        .border_t_8()
-                        .border_color(rgb(0x303848))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap_4()
-                        .child(div().w(px(11.)).h(px(11.)).bg(rgb(0x22344b)))
-                        .child(div().w(px(11.)).h(px(11.)).bg(rgb(0x22344b))),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .child(div().w(px(32.)).h(px(112.)).bg(rgb(arms)))
-                        .child(div().w(px(94.)).h(px(112.)).bg(rgb(shirt)))
-                        .child(div().w(px(32.)).h(px(112.)).bg(rgb(arms))),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .child(div().w(px(45.)).h(px(95.)).bg(rgb(0x334359)))
-                        .child(div().w(px(45.)).h(px(95.)).bg(rgb(0x334359))),
-                ),
+                .justify_center()
+                .child(skin_image),
         )
         .child(
             div()
@@ -1780,6 +1933,73 @@ fn badge(label: &'static str, active: bool) -> Tag {
     } else {
         Tag::secondary().small().child(label)
     }
+}
+
+fn render_minecraft_skin_preview(png_bytes: &[u8]) -> Option<Vec<u8>> {
+    use image::{ImageFormat, Rgba, RgbaImage, imageops};
+
+    let src = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    let (sw, sh) = src.dimensions();
+    if sw < 64 || sh < 32 {
+        return None;
+    }
+
+    let mut canvas = RgbaImage::from_pixel(16, 32, Rgba([0, 0, 0, 0]));
+    let mut blit = |sx: u32, sy: u32, dx: u32, dy: u32, w: u32, h: u32| {
+        if sx + w > sw || sy + h > sh {
+            return;
+        }
+        for py in 0..h {
+            for px_i in 0..w {
+                let top = *src.get_pixel(sx + px_i, sy + py);
+                if top[3] == 0 {
+                    continue;
+                }
+                let dst = canvas.get_pixel_mut(dx + px_i, dy + py);
+                if top[3] == 255 || dst[3] == 0 {
+                    *dst = top;
+                } else {
+                    let a = top[3] as f32 / 255.0;
+                    let inv = 1.0 - a;
+                    dst[0] = (top[0] as f32 * a + dst[0] as f32 * inv).round() as u8;
+                    dst[1] = (top[1] as f32 * a + dst[1] as f32 * inv).round() as u8;
+                    dst[2] = (top[2] as f32 * a + dst[2] as f32 * inv).round() as u8;
+                    dst[3] = 255;
+                }
+            }
+        }
+    };
+
+    // Base body parts (front-facing).
+    blit(8, 8, 4, 0, 8, 8); // Head
+    blit(20, 20, 4, 8, 8, 12); // Torso
+    blit(44, 20, 0, 8, 4, 12); // Right Arm
+    blit(4, 20, 4, 20, 4, 12); // Right Leg
+    if sh >= 64 {
+        blit(36, 52, 12, 8, 4, 12); // Left Arm
+        blit(20, 52, 8, 20, 4, 12); // Left Leg
+    } else {
+        // Legacy 64x32 skin: mirror right arm/leg.
+        blit(44, 20, 12, 8, 4, 12);
+        blit(4, 20, 8, 20, 4, 12);
+    }
+
+    // Overlay layers (hat, jacket, sleeves, pants).
+    blit(40, 8, 4, 0, 8, 8); // Hat
+    if sh >= 64 {
+        blit(20, 36, 4, 8, 8, 12); // Jacket
+        blit(44, 36, 0, 8, 4, 12); // Right Sleeve
+        blit(52, 52, 12, 8, 4, 12); // Left Sleeve
+        blit(4, 36, 4, 20, 4, 12); // Right Pant
+        blit(4, 52, 8, 20, 4, 12); // Left Pant
+    }
+
+    let scaled = imageops::resize(&canvas, 192, 384, imageops::FilterType::Nearest);
+    let mut out = std::io::Cursor::new(Vec::new());
+    scaled.write_to(&mut out, ImageFormat::Png).ok()?;
+    Some(out.into_inner())
 }
 
 fn solar_icon(path: &'static str, size: Pixels, color: impl Into<Hsla>) -> Svg {
