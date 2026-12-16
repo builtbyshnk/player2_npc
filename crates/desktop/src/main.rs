@@ -1112,7 +1112,8 @@ impl Render for Panel {
             .child(
                 TitleBar::new().child(
                     h_flex()
-                        .w_full()
+                        .flex_1()
+                        .min_w_0()
                         .items_center()
                         .justify_between()
                         .pr_3()
