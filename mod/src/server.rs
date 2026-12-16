@@ -140,11 +140,18 @@ pub fn receive_uuid(uuid: u128, input: ClientMessage) {
     let session = state.players.entry(uuid).or_default();
     match input {
         ClientMessage::Ready { ready } => {
+            let mut removed = None;
             if !ready {
                 session.pending = None;
                 session.input = None;
+                session.travel = None;
+                session.travel_retry = None;
+                removed = session.body.take();
             }
             session.ready = ready;
+            if let Some(body) = removed {
+                state.removal.push((uuid, body));
+            }
         }
         ClientMessage::SetName { name } if valid_text(&name, 32) => {
             if session.name.as_deref() != Some(name.as_str()) {

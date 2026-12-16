@@ -54,6 +54,9 @@ fn main() {
                 ))])
                 .expect("load Lexend font");
             cx.activate(true);
+            let active_voice_tx: Arc<Mutex<Option<mpsc::Sender<VoiceCommand>>>> =
+                Arc::new(Mutex::new(None));
+            let panel_voice_tx = active_voice_tx.clone();
             let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
             gpui_kit::open_window(
                 WindowOptions {
@@ -67,8 +70,14 @@ fn main() {
                 cx,
                 move |window, cx| {
                     cx.new(|cx| {
-                        let mut panel =
-                            Panel::new(window, cx, shared, directory.ok(), bridge_status);
+                        let mut panel = Panel::new(
+                            window,
+                            cx,
+                            shared,
+                            directory.ok(),
+                            bridge_status,
+                            panel_voice_tx,
+                        );
                         if has_saved_settings && panel.bridge_ok {
                             panel.test_provider(cx);
                         }
@@ -77,8 +86,12 @@ fn main() {
                 },
             )
             .detach_and_log_err(cx);
-            cx.on_window_closed(|cx, _| {
+            cx.on_window_closed(move |cx, _| {
                 if cx.windows().is_empty() {
+                    if let Some(tx) = active_voice_tx.lock().unwrap().take() {
+                        let _ = tx.send(VoiceCommand::Disconnect);
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
                     cx.quit();
                 }
             })
@@ -125,6 +138,7 @@ struct Panel {
     talking: bool,
     server_connecting: bool,
     voice_tx: Option<mpsc::Sender<VoiceCommand>>,
+    active_voice_tx: Arc<Mutex<Option<mpsc::Sender<VoiceCommand>>>>,
     server_events: mpsc::Receiver<ServerEvent>,
     server_sender: mpsc::Sender<ServerEvent>,
     microphones: Vec<String>,
@@ -143,6 +157,7 @@ impl Panel {
         shared: Shared,
         directory: Option<PathBuf>,
         bridge: Result<(), String>,
+        active_voice_tx: Arc<Mutex<Option<mpsc::Sender<VoiceCommand>>>>,
     ) -> Self {
         let settings = shared.lock().unwrap().settings.clone();
         let model = if settings.backend == Backend::Groq {
@@ -212,6 +227,7 @@ impl Panel {
             talking: false,
             server_connecting: false,
             voice_tx: None,
+            active_voice_tx,
             server_events,
             server_sender,
             microphones: audio::microphones(),
@@ -330,6 +346,7 @@ impl Panel {
                     self.server_connecting = false;
                     self.talking = false;
                     self.voice_tx = None;
+                    *self.active_voice_tx.lock().unwrap() = None;
                     self.status = reason;
                 }
             }
@@ -591,6 +608,7 @@ impl Panel {
         self.server_connecting = true;
         self.status = format!("Connecting to {addr}…");
         let (voice_tx, voice_rx) = mpsc::channel();
+        *self.active_voice_tx.lock().unwrap() = Some(voice_tx.clone());
         self.voice_tx = Some(voice_tx);
         let shared = self.shared.clone();
         let events_tx = self.server_sender.clone();
@@ -601,6 +619,7 @@ impl Panel {
     }
 
     fn disconnect_server(&mut self, cx: &mut Context<Self>) {
+        *self.active_voice_tx.lock().unwrap() = None;
         if let Some(tx) = self.voice_tx.take() {
             let _ = tx.send(VoiceCommand::Disconnect);
         }
@@ -1030,7 +1049,9 @@ impl Render for Panel {
                 .child(div().flex().gap_3().text_sm().flex_wrap()
                     .child(badge(if self.bridge_ok { "App  •  Running" } else { "App  •  Unavailable" }, self.bridge_ok, green))
                     .child(badge(if state.ready { "AI Provider  •  Ready" } else { "AI Provider  •  Needs Setup" }, state.ready, green))
-                    .child(badge(if state.connected > 0 { "Mod  •  Connected" } else { "Mod  •  Waiting" }, state.connected > 0, green)))
+                    .child(badge(if state.connected > 0 { "Server  •  Connected" } else { "Server  •  Offline" }, state.connected > 0, green))
+                    .child(badge(if self.talking { "Voice  •  Listening…" } else if self.settings.voice { "Voice  •  Ready" } else { "Voice  •  Click to Talk" }, self.talking || self.settings.voice, green)))
+                .child(div().px_3().py_2().rounded_md().bg(rgb(0x1b2436)).border_1().border_color(rgb(0x2c3b57)).text_sm().text_color(rgb(0xd0e5f7)).child(format!("Live Status: {}", self.status)))
                 .child(div().h(px(1.)).bg(rgb(0x302b45)))
                 .child(div().flex().flex_col().gap_1()
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xc084fc)).child(match page { Page::QuickSetup => "Start Here", Page::Companion => "Companion", Page::Provider => "Connection", Page::Voice => "Audio", Page::Horizon => "Setup" }))
