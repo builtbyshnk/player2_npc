@@ -34,6 +34,37 @@ use std::time::Duration;
 const GROQ_KEYS_URL: &str = "https://console.groq.com/keys";
 const OLLAMA_DOWNLOAD_URL: &str = "https://ollama.com/download";
 
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        let bytes: Option<&'static [u8]> = match path {
+            "solar/play-bold.svg" => Some(include_bytes!("../assets/icons/play-bold.svg")),
+            "solar/user-rounded-bold.svg" => {
+                Some(include_bytes!("../assets/icons/user-rounded-bold.svg"))
+            }
+            "solar/settings-bold.svg" => Some(include_bytes!("../assets/icons/settings-bold.svg")),
+            "solar/microphone-3-bold.svg" => {
+                Some(include_bytes!("../assets/icons/microphone-3-bold.svg"))
+            }
+            "solar/volume-loud-bold.svg" => {
+                Some(include_bytes!("../assets/icons/volume-loud-bold.svg"))
+            }
+            "solar/server-bold.svg" => Some(include_bytes!("../assets/icons/server-bold.svg")),
+            "solar/cpu-bolt-bold.svg" => Some(include_bytes!("../assets/icons/cpu-bolt-bold.svg")),
+            _ => None,
+        };
+        if let Some(bytes) = bytes {
+            return Ok(Some(std::borrow::Cow::Borrowed(bytes)));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        gpui_kit::assets::Assets.list(path)
+    }
+}
+
 fn main() {
     let directory = data_dir();
     let settings = directory.as_ref().ok().and_then(|directory| {
@@ -52,7 +83,7 @@ fn main() {
             bridge::start(directory, shared.clone()).map_err(|error| error.to_string())
         });
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
@@ -679,11 +710,21 @@ impl Panel {
         });
         let mut box_card = card(cx)
             .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(cx.theme().foreground)
-                    .child("AI Provider (Groq API Key or Local Ollama)"),
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(solar_icon(
+                        "solar/cpu-bolt-bold.svg",
+                        px(16.),
+                        cx.theme().foreground,
+                    ))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child("AI Provider (Groq API Key or Local Ollama)"),
+                    ),
             )
             .child(
                 div()
@@ -887,11 +928,21 @@ impl Panel {
                     .gap_2()
                     .flex_wrap()
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(cx.theme().foreground)
-                            .child("Server Connection (No Client Mod Needed)"),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(solar_icon(
+                                "solar/server-bold.svg",
+                                px(16.),
+                                cx.theme().foreground,
+                            ))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("Server Connection (No Client Mod Needed)"),
+                            ),
                     )
                     .child(if connected {
                         Tag::success().small().child(link_label)
@@ -1018,7 +1069,13 @@ impl Panel {
                             talk_btn.primary()
                         };
                         row.child(
-                            talk_btn.on_click(cx.listener(|this, _, _, cx| this.toggle_talk(cx))),
+                            talk_btn
+                                .child(solar_icon(
+                                    "solar/microphone-3-bold.svg",
+                                    px(14.),
+                                    cx.theme().primary_foreground,
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_talk(cx))),
                         )
                         .child(
                             Switch::new("quick-speak")
@@ -1294,18 +1351,29 @@ impl Render for Panel {
                             )
                             .children(
                                 [
-                                    (Page::Home, "Play"),
-                                    (Page::Companion, "Companion"),
-                                    (Page::Settings, "Settings"),
+                                    (Page::Home, "Play", "solar/play-bold.svg"),
+                                    (Page::Companion, "Companion", "solar/user-rounded-bold.svg"),
+                                    (Page::Settings, "Settings", "solar/settings-bold.svg"),
                                 ]
                                 .into_iter()
                                 .enumerate()
-                                .map(|(index, (target, label))| {
+                                .map(|(index, (target, label, icon_path))| {
                                     let active = page == target;
+                                    let icon_color = if active {
+                                        cx.theme().primary_foreground
+                                    } else {
+                                        muted
+                                    };
                                     let btn = Button::new(("nav", index))
-                                        .label(label)
                                         .w_full()
-                                        .justify_start();
+                                        .justify_start()
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(solar_icon(icon_path, px(15.), icon_color))
+                                                .child(label),
+                                        );
                                     if active {
                                         btn.primary()
                                     } else {
@@ -1712,6 +1780,14 @@ fn badge(label: &'static str, active: bool) -> Tag {
     } else {
         Tag::secondary().small().child(label)
     }
+}
+
+fn solar_icon(path: &'static str, size: Pixels, color: impl Into<Hsla>) -> Svg {
+    svg()
+        .path(path)
+        .size(size)
+        .flex_shrink_0()
+        .text_color(color.into())
 }
 
 fn card(cx: &App) -> Div {
