@@ -903,6 +903,22 @@ impl Panel {
                             button("talk-now", talk_label, self.talking)
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_talk(cx))),
                         )
+                        .child(
+                            button(
+                                "quick-speak",
+                                if self.settings.speak {
+                                    "Speak Replies: ON"
+                                } else {
+                                    "Speak Replies: OFF"
+                                },
+                                self.settings.speak,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.speak = !this.settings.speak;
+                                this.save_settings_to_disk();
+                                cx.notify();
+                            })),
+                        )
                     }),
             )
             .child(
