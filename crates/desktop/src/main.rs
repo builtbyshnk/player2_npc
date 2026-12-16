@@ -5,20 +5,27 @@
 
 mod audio;
 mod bridge;
+mod horizon;
 mod provider;
 
 use bridge::{Shared, State};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{prelude::*, *};
+use horizon::{
+    DetectedLauncher, HORIZON_BUILD, HorizonInstance, MOD_URL, default_launcher_path,
+    detect_launchers, install_mod_to_instance, open_url, scan_instances,
+};
 use player2_npc_protocol::{Prompt, data_dir};
-use provider::{Backend, Provider, Settings, credential};
-use std::path::{Path, PathBuf};
+use provider::{
+    Backend, GROQ_PRESETS, OLLAMA_PRESETS, Provider, Settings, credential, groq_key_present,
+};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-const MOD_URL: &str = "https://github.com/builtbyshnk/player2_npc";
-const HORIZON_BUILD: &str = "nightly-2026-12-13-7ec3f5b";
+const GROQ_KEYS_URL: &str = "https://console.groq.com/keys";
+const OLLAMA_DOWNLOAD_URL: &str = "https://ollama.com/download";
 
 fn main() {
     let directory = data_dir();
@@ -82,11 +89,15 @@ fn main() {
 enum ResultEvent {
     Provider(u64, Result<(), String>),
     Status(String),
-    Instances(Result<Vec<String>, String>),
+    Instances(Result<Vec<HorizonInstance>, String>),
+    OllamaModels(Result<Vec<String>, String>),
+    OllamaPull(String, Result<(), String>),
+    ModInstalled(Result<PathBuf, String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
+    QuickSetup,
     Companion,
     Provider,
     Voice,
@@ -101,11 +112,16 @@ struct Panel {
     settings: Settings,
     companion_name: Entity<InputState>,
     groq_key: Entity<InputState>,
+    groq_saved: bool,
     model: Entity<InputState>,
     keybind: Entity<InputState>,
     launcher: Entity<InputState>,
+    launchers: Vec<DetectedLauncher>,
+    ollama_models: Vec<String>,
+    ollama_running: Option<bool>,
+    pulling_model: bool,
     microphones: Vec<String>,
-    instances: Vec<String>,
+    instances: Vec<HorizonInstance>,
     instance: Option<String>,
     status: String,
     previous_activity: String,
@@ -133,8 +149,14 @@ impl Panel {
             .err()
             .map(|error| format!("Local mod connection unavailable. {error}"))
             .unwrap_or_else(|| "Choose a provider and test the connection.".into());
-        let panel = Self {
-            page: Page::Companion,
+        let launchers = detect_launchers();
+        let initial_launcher = launchers
+            .first()
+            .map(|item| item.path.clone())
+            .unwrap_or_else(default_launcher_path);
+        let groq_saved = groq_key_present();
+        let mut panel = Self {
+            page: Page::QuickSetup,
             shared,
             directory,
             bridge_ok: bridge.is_ok(),
@@ -143,9 +165,14 @@ impl Panel {
             }),
             groq_key: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Paste a Groq API key")
+                    .placeholder(if groq_saved {
+                        "Groq key saved (paste to replace)"
+                    } else {
+                        "Paste a Groq API key (gsk_...)"
+                    })
                     .masked(true)
             }),
+            groq_saved,
             model: cx.new(|cx| InputState::new(window, cx).default_value(model.clone())),
             keybind: cx.new(|cx| {
                 InputState::new(window, cx).default_value(
@@ -158,8 +185,12 @@ impl Panel {
             }),
             launcher: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .default_value(launcher_path().to_string_lossy().into_owned())
+                    .default_value(initial_launcher.to_string_lossy().into_owned())
             }),
+            launchers,
+            ollama_models: Vec::new(),
+            ollama_running: None,
+            pulling_model: false,
             microphones: audio::microphones(),
             instances: Vec::new(),
             instance: None,
@@ -169,6 +200,10 @@ impl Panel {
             results,
             sender,
         };
+        panel.refresh_ollama(cx);
+        if !panel.launchers.is_empty() {
+            panel.find_instances(cx);
+        }
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -198,15 +233,57 @@ impl Panel {
                 }
                 ResultEvent::Status(status) => self.status = status,
                 ResultEvent::Instances(Ok(instances)) => {
-                    self.instance = instances.first().cloned();
+                    if self
+                        .instance
+                        .as_ref()
+                        .is_none_or(|selected| !instances.iter().any(|item| &item.id == selected))
+                    {
+                        self.instance = instances.first().map(|item| item.id.clone());
+                    }
                     self.instances = instances;
                     self.status = if self.instances.is_empty() {
-                        "Select or pin the supported build in Horizon Launcher, then look for instances again."
+                        format!(
+                            "Select or install {HORIZON_BUILD} in Horizon Launcher, then click Scan."
+                        )
+                    } else if self.instances.iter().any(|item| item.mod_installed) {
+                        "Compatible Horizon instance found with Player 2 NPC mod installed.".into()
                     } else {
-                        "Select the same instance in the Horizon launcher before installing the mod."
-                    }.into();
+                        "Compatible Horizon instance found. Click Install Mod to add Player 2 NPC."
+                            .into()
+                    };
                 }
                 ResultEvent::Instances(Err(error)) => self.status = error,
+                ResultEvent::OllamaModels(Ok(models)) => {
+                    self.ollama_running = Some(true);
+                    self.ollama_models = models;
+                }
+                ResultEvent::OllamaModels(Err(_)) => {
+                    self.ollama_running = Some(false);
+                    self.ollama_models.clear();
+                }
+                ResultEvent::OllamaPull(model, result) => {
+                    self.pulling_model = false;
+                    match result {
+                        Ok(()) => {
+                            if !self.ollama_models.iter().any(|m| m == &model) {
+                                self.ollama_models.push(model.clone());
+                            }
+                            self.ollama_running = Some(true);
+                            self.status =
+                                format!("Downloaded {model} in Ollama. Testing connection…");
+                            self.save_test_without_window(cx);
+                        }
+                        Err(error) => self.status = error,
+                    }
+                }
+                ResultEvent::ModInstalled(Ok(path)) => {
+                    self.status = format!(
+                        "Installed mod to {}. Open Horizon Launcher, enable it in Mods, and launch!",
+                        path.display()
+                    );
+                    self.find_instances(cx);
+                }
+                ResultEvent::ModInstalled(Err(error)) => self.status = error,
             }
         }
         let activity = self.shared.lock().unwrap().activity.clone();
@@ -234,6 +311,24 @@ impl Panel {
     }
 
     fn save_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.groq_key.read(cx).value();
+        if !key.trim().is_empty() {
+            if credential()
+                .and_then(|entry| entry.set_password(key.trim()))
+                .is_err()
+            {
+                self.status = "The OS credential store could not save the Groq key.".into();
+                cx.notify();
+                return;
+            }
+            self.groq_saved = true;
+            self.groq_key
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.save_test_without_window(cx);
+    }
+
+    fn save_test_without_window(&mut self, cx: &mut Context<Self>) {
         let name = self.companion_name.read(cx).value().trim().to_string();
         if !player2_npc_protocol::valid_text(&name, 32) {
             self.status = "Enter a companion name of up to 32 bytes.".into();
@@ -258,19 +353,6 @@ impl Panel {
         match self.settings.backend {
             Backend::Groq => self.settings.groq_model = model,
             Backend::Ollama => self.settings.ollama_model = model,
-        }
-        let key = self.groq_key.read(cx).value();
-        if !key.trim().is_empty() {
-            if credential()
-                .and_then(|entry| entry.set_password(key.trim()))
-                .is_err()
-            {
-                self.status = "The OS credential store could not save the Groq key.".into();
-                cx.notify();
-                return;
-            }
-            self.groq_key
-                .update(cx, |input, cx| input.set_value("", window, cx));
         }
         if let Some(directory) = &self.directory {
             let result = serde_json::to_vec_pretty(&self.settings)
@@ -343,45 +425,360 @@ impl Panel {
         cx.notify();
     }
 
-    fn find_instances(&mut self, cx: &mut Context<Self>) {
-        let launcher = self.launcher.read(cx).value().trim().to_string();
+    fn refresh_ollama(&mut self, cx: &mut Context<Self>) {
         let sender = self.sender.clone();
-        self.status = "Finding Horizon instances…".into();
         std::thread::spawn(move || {
-            let result = (|| {
-                let versions = Command::new(&launcher)
-                    .args(["--json", "versions", "--installed"])
-                    .output()
-                    .map_err(|_| "Set the path to the Horizon Launcher executable.".to_string())?;
-                let versions: serde_json::Value = serde_json::from_slice(&versions.stdout)
-                    .map_err(|_| "Could not read the launcher's installed builds.")?;
-                if !versions["installed"].as_array().is_some_and(|versions| {
-                    versions.iter().any(|v| v.as_str() == Some(HORIZON_BUILD))
-                }) {
-                    return Err(format!(
-                        "Install {HORIZON_BUILD} in Horizon Launcher first."
-                    ));
-                }
-                let output = Command::new(launcher)
-                    .args(["--json", "instance", "list"])
-                    .output()
-                    .map_err(|_| "Could not open Horizon Launcher.")?;
-                let instances: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)
-                    .map_err(|_| "Could not read Horizon instances.")?;
-                let default_version = versions["selected"].as_str();
-                Ok(instances
-                    .iter()
-                    .filter(|instance| {
-                        instance["java"].is_null()
-                            && instance["version"].as_str().or(default_version)
-                                == Some(HORIZON_BUILD)
-                    })
-                    .filter_map(|instance| instance["name"].as_str().map(str::to_owned))
-                    .collect())
-            })();
-            let _ = sender.send(ResultEvent::Instances(result));
+            let result = Provider::new().and_then(|provider| provider.ollama_models());
+            let _ = sender.send(ResultEvent::OllamaModels(result));
         });
         cx.notify();
+    }
+
+    fn pull_ollama_model(&mut self, cx: &mut Context<Self>) {
+        if self.pulling_model {
+            return;
+        }
+        let model = self.model.read(cx).value().trim().to_string();
+        if model.is_empty() {
+            self.status = "Enter an Ollama model name first.".into();
+            cx.notify();
+            return;
+        }
+        self.pulling_model = true;
+        self.status = format!("Downloading {model} via Ollama (this may take a few minutes)…");
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            let result = Provider::new().and_then(|provider| provider.pull_ollama_model(&model));
+            let _ = sender.send(ResultEvent::OllamaPull(model, result));
+        });
+        cx.notify();
+    }
+
+    fn select_launcher(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.launcher.update(cx, |input, cx| {
+            input.set_value(path.to_string_lossy().into_owned(), window, cx)
+        });
+        self.find_instances(cx);
+    }
+
+    fn find_instances(&mut self, cx: &mut Context<Self>) {
+        self.launchers = detect_launchers();
+        let launcher = PathBuf::from(self.launcher.read(cx).value().trim());
+        let sender = self.sender.clone();
+        self.status = "Scanning Horizon instances…".into();
+        std::thread::spawn(move || {
+            let _ = sender.send(ResultEvent::Instances(scan_instances(&launcher)));
+        });
+        cx.notify();
+    }
+
+    fn install_mod(&mut self, cx: &mut Context<Self>) {
+        let Some(selected) = self
+            .instance
+            .as_ref()
+            .and_then(|id| self.instances.iter().find(|item| &item.id == id))
+            .cloned()
+        else {
+            self.status = "Scan and select a compatible Horizon instance first.".into();
+            cx.notify();
+            return;
+        };
+        let sender = self.sender.clone();
+        self.status = format!("Installing Player 2 NPC mod into {}…", selected.name);
+        std::thread::spawn(move || {
+            let _ = sender.send(ResultEvent::ModInstalled(install_mod_to_instance(
+                &selected,
+            )));
+        });
+        cx.notify();
+    }
+
+    fn open_launcher(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(MOD_URL.to_owned()));
+        let launcher = self.launcher.read(cx).value();
+        self.status = if Command::new(launcher.trim()).spawn().is_ok() {
+            "Opened Horizon Launcher. Make sure Player 2 NPC is enabled in Mods, then launch!"
+        } else {
+            "Mod link copied. Open Horizon Launcher and install it from the Mods page."
+        }
+        .into();
+        cx.notify();
+    }
+
+    fn render_provider_card(&self, cx: &mut Context<Self>) -> Div {
+        let muted = rgb(0x9aacc0);
+        let current_model = self.model.read(cx).value().to_string();
+        let is_groq = self.settings.backend == Backend::Groq;
+        let ollama_has_model = self.ollama_models.iter().any(|m| {
+            m == current_model.trim() || m.starts_with(&format!("{}:", current_model.trim()))
+        });
+        let mut box_card = card()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xd0e5f7))
+                    .child("1. AI Provider (Groq API Key or Local Ollama)"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        button("groq", "Groq (Cloud API)", is_groq).on_click(cx.listener(
+                            |this, _, window, cx| this.select_provider(Backend::Groq, window, cx),
+                        )),
+                    )
+                    .child(
+                        button("ollama", "Local Ollama", !is_groq).on_click(cx.listener(
+                            |this, _, window, cx| this.select_provider(Backend::Ollama, window, cx),
+                        )),
+                    ),
+            );
+
+        if is_groq {
+            let key_status = if self.groq_saved {
+                "API Key: Saved in system keyring"
+            } else {
+                "API Key: Not set yet"
+            };
+            box_card = box_card
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(if self.groq_saved { 0x86d8a8 } else { 0xfbbf24 }))
+                                .child(key_status),
+                        )
+                        .child(button("get-groq-key", "Get free Groq key", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.status = open_url(GROQ_KEYS_URL)
+                                    .map(|_| "Opened console.groq.com/keys in your browser.".into())
+                                    .unwrap_or_else(|e| e);
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(Input::new(&self.groq_key))
+                .child(div().flex().gap_2().flex_wrap().children(
+                    GROQ_PRESETS.iter().enumerate().map(|(idx, (id, label))| {
+                        let model_id = (*id).to_owned();
+                        button(("groq-preset", idx), *label, current_model.trim() == *id).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.model.update(cx, |input, cx| {
+                                    input.set_value(model_id.clone(), window, cx)
+                                });
+                                cx.notify();
+                            }),
+                        )
+                    }),
+                ))
+                .child(Input::new(&self.model));
+        } else {
+            let ollama_label = match self.ollama_running {
+                Some(true) => format!(
+                    "Ollama detected ({} model{} installed)",
+                    self.ollama_models.len(),
+                    if self.ollama_models.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                ),
+                Some(false) => "Ollama not detected on 127.0.0.1:11434".into(),
+                None => "Checking Ollama…".into(),
+            };
+            let mut model_chips: Vec<String> = OLLAMA_PRESETS
+                .iter()
+                .map(|(id, _)| (*id).to_owned())
+                .collect();
+            for installed in &self.ollama_models {
+                if !model_chips.contains(installed) {
+                    model_chips.push(installed.clone());
+                }
+            }
+            box_card = box_card
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(if self.ollama_running == Some(true) {
+                                    0x86d8a8
+                                } else {
+                                    0xfbbf24
+                                }))
+                                .child(ollama_label),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(button("refresh-ollama", "Check Ollama", false).on_click(
+                                    cx.listener(|this, _, _, cx| this.refresh_ollama(cx)),
+                                ))
+                                .when(self.ollama_running == Some(false), |row| {
+                                    row.child(
+                                        button("get-ollama", "Download Ollama", false).on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.status = open_url(OLLAMA_DOWNLOAD_URL)
+                                                .map(|_| {
+                                                    "Opened ollama.com/download in your browser."
+                                                        .into()
+                                                })
+                                                .unwrap_or_else(|e| e);
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        ),
+                )
+                .child(div().flex().gap_2().flex_wrap().children(
+                    model_chips.into_iter().enumerate().map(|(idx, model_id)| {
+                        let label = OLLAMA_PRESETS
+                            .iter()
+                            .find(|(id, _)| *id == model_id)
+                            .map(|(_, label)| (*label).to_owned())
+                            .unwrap_or_else(|| model_id.clone());
+                        let selected = current_model.trim() == model_id;
+                        button(("ollama-preset", idx), label, selected).on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.model.update(cx, |input, cx| {
+                                    input.set_value(model_id.clone(), window, cx)
+                                });
+                                cx.notify();
+                            },
+                        ))
+                    }),
+                ))
+                .child(Input::new(&self.model))
+                .when(
+                    self.ollama_running == Some(true) && !ollama_has_model,
+                    |c| {
+                        let pull_label = if self.pulling_model {
+                            "Downloading model…".to_owned()
+                        } else {
+                            format!("Download {} in Ollama", current_model.trim())
+                        };
+                        c.child(
+                            button("pull-ollama", pull_label, false)
+                                .on_click(cx.listener(|this, _, _, cx| this.pull_ollama_model(cx))),
+                        )
+                    },
+                );
+        }
+
+        box_card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    button("save-ai", "Save & Test AI", true)
+                        .on_click(cx.listener(|this, _, window, cx| this.save_test(window, cx))),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Groq uses the cloud; Ollama runs locally on your PC."),
+                ),
+        )
+    }
+
+    fn render_horizon_card(&self, cx: &mut Context<Self>) -> Div {
+        let muted = rgb(0x9aacc0);
+        let current_launcher = self.launcher.read(cx).value().trim().to_string();
+        let selected_instance = self
+            .instance
+            .as_ref()
+            .and_then(|id| self.instances.iter().find(|item| &item.id == id));
+
+        card()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xd0e5f7))
+                    .child("2. Connect Horizon Launcher (Official or Free)"),
+            )
+            .when(!self.launchers.is_empty(), |c| {
+                c.child(div().flex().gap_2().flex_wrap().children(
+                    self.launchers.iter().enumerate().map(|(index, item)| {
+                        let path = item.path.clone();
+                        let selected = current_launcher == path.to_string_lossy();
+                        button(("launcher-chip", index), item.kind.label(), selected).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.select_launcher(path.clone(), window, cx)
+                            }),
+                        )
+                    }),
+                ))
+            })
+            .child(Input::new(&self.launcher))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        button("find", "Scan Instances", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.find_instances(cx))),
+                    )
+                    .child(
+                        button(
+                            "install-mod",
+                            if selected_instance.is_some_and(|i| i.mod_installed) {
+                                "Reinstall Mod"
+                            } else {
+                                "Install Mod (1-Click)"
+                            },
+                            selected_instance.is_some_and(|i| !i.mod_installed),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.install_mod(cx))),
+                    )
+                    .child(
+                        button("open", "Open Horizon Launcher", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_launcher(cx))),
+                    ),
+            )
+            .child(div().flex().flex_wrap().gap_2().children(
+                self.instances.iter().enumerate().map(|(index, item)| {
+                    let id = item.id.clone();
+                    let label = if item.mod_installed {
+                        format!("{}  •  Mod installed", item.name)
+                    } else {
+                        format!("{}  •  Needs mod", item.name)
+                    };
+                    button(
+                        ("instance", index),
+                        label,
+                        self.instance.as_ref() == Some(&item.id),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.instance = Some(id.clone());
+                        cx.notify();
+                    }))
+                }),
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(format!("Supported Horizon build: {HORIZON_BUILD}")),
+            )
     }
 }
 
@@ -399,6 +796,10 @@ impl Render for Panel {
         };
         let page = self.page;
         let (title, subtitle) = match page {
+            Page::QuickSetup => (
+                "Quick Setup",
+                "Set up your AI key or Ollama, install the mod in Official or Free Horizon, and play.",
+            ),
             Page::Companion => (
                 "Customize Your Companion",
                 "Create and personalize your AI teammate for Horizon.",
@@ -418,21 +819,34 @@ impl Render for Panel {
                 .child(div().mt_4().mb_6().flex().flex_col().gap_1()
                     .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Player 2 NPC"))
                     .child(div().text_sm().text_color(rgb(0xaaa7c2)).child("AI teammate for Horizon")))
-                .children([(Page::Companion, "Companion"), (Page::Provider, "AI Provider"), (Page::Voice, "Voice"), (Page::Horizon, "Horizon Setup")].into_iter().enumerate().map(|(index, (target, label))| {
+                .children([
+                    (Page::QuickSetup, "Quick Setup"),
+                    (Page::Companion, "Companion"),
+                    (Page::Provider, "AI Provider"),
+                    (Page::Voice, "Voice"),
+                    (Page::Horizon, "Horizon Setup"),
+                ].into_iter().enumerate().map(|(index, (target, label))| {
                     button(("nav", index), label, page == target).on_click(cx.listener(move |this, _, _, cx| { this.page = target; cx.notify(); }))
                 }))
                 .child(div().flex_1())
                 .child(div().text_sm().text_color(rgb(0xaaa7c2)).child("HORIZON  •  DEDICATED SERVER")))
             .child(div().id("content").flex_1().h_full().overflow_y_scroll().p_6().flex().flex_col().gap_5()
-                .child(div().flex().gap_3().text_sm()
+                .child(div().flex().gap_3().text_sm().flex_wrap()
                     .child(badge(if self.bridge_ok { "App  •  Running" } else { "App  •  Unavailable" }, self.bridge_ok, green))
-                    .child(badge(if state.connected > 0 { "Mod  •  Connected" } else { "Mod  •  Waiting" }, state.connected > 0, green))
-                    .child(badge(if state.ready { "AI Provider  •  Ready" } else { "AI Provider  •  Untested" }, state.ready, green)))
+                    .child(badge(if state.ready { "AI Provider  •  Ready" } else { "AI Provider  •  Needs Setup" }, state.ready, green))
+                    .child(badge(if state.connected > 0 { "Mod  •  Connected" } else { "Mod  •  Waiting" }, state.connected > 0, green)))
                 .child(div().h(px(1.)).bg(rgb(0x302b45)))
                 .child(div().flex().flex_col().gap_1()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xc084fc)).child(match page { Page::Companion => "Companion", Page::Provider => "Connection", Page::Voice => "Audio", Page::Horizon => "Setup" }))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xc084fc)).child(match page { Page::QuickSetup => "Start Here", Page::Companion => "Companion", Page::Provider => "Connection", Page::Voice => "Audio", Page::Horizon => "Setup" }))
                     .child(div().text_3xl().font_weight(FontWeight::BOLD).child(title))
                     .child(div().text_sm().text_color(muted).child(subtitle)))
+                .when(page == Page::QuickSetup, |content| content
+                    .child(self.render_provider_card(cx))
+                    .child(self.render_horizon_card(cx))
+                    .child(card().child(section("3. Summon in Horizon"))
+                        .child(div().text_sm().text_color(muted).child("Keep this app open, launch your instance in Horizon, join your server, and type:"))
+                        .child("/companion summon")
+                        .child("/companion say Can you give me 10 cobblestone?")))
                 .when(page == Page::Companion, |content| content.child(div().flex().gap_5().items_start()
                     .child(div().flex_1().child(companion_preview(&self.settings.companion_skin, self.companion_name.read(cx).value().to_string())))
                     .child(div().flex_1().flex().flex_col().gap_4()
@@ -446,38 +860,15 @@ impl Render for Panel {
                             .child(div().text_sm().text_color(muted).child("Summon your AI companion in Horizon after the mod is connected.")))
                         .child(button("save-companion", "Save changes", true).on_click(cx.listener(|this, _, window, cx| this.save_companion(window, cx)))))))
                 .when(page == Page::Horizon, |content| content
-            .child(card().child(section("Horizon Launcher"))
-                .child(Input::new(&self.launcher))
-                .child(div().flex().gap_2()
-                    .child(button("find", "Find instances", false).on_click(cx.listener(|this, _, _, cx| this.find_instances(cx))))
-                    .child(button("open", "Open launcher and copy mod link", false).on_click(cx.listener(|this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(MOD_URL.to_owned()));
-                        let launcher = this.launcher.read(cx).value();
-                        this.status = if Command::new(launcher.trim()).spawn().is_ok() { "In Mods, install from the copied GitHub link, review the native trust dialog, and build." } else { "Mod link copied. Open Horizon Launcher and install it from the Mods page." }.into();
-                        cx.notify();
-                    }))))
-                .child(div().flex().flex_wrap().gap_2().children(self.instances.iter().enumerate().map(|(index, instance)| {
-                    let name = instance.clone();
-                    button(("instance", index), name.clone(), self.instance.as_ref() == Some(instance))
-                        .on_click(cx.listener(move |this, _, _, cx| { this.instance = Some(name.clone()); cx.notify(); }))
-                }))))
-            .child(card().child(section("Connection help"))
-                .child(div().text_sm().text_color(muted).child("Mod waiting means the desktop app has not connected to a modded Horizon client. Launch the matching instance and join a dedicated server with the mod installed on both client and server."))
-                .child(div().text_sm().text_color(muted).child("Supported build: nightly-2026-12-13-7ec3f5b")))
-            .child(card().child(section("In Horizon"))
-                .child("/companion summon")
-                .child("/companion inventory")
-                .child("/companion say Can you give me 10 cobblestone?"))
-                )
+                    .child(self.render_horizon_card(cx))
+                    .child(card().child(section("Connection help"))
+                        .child(div().text_sm().text_color(muted).child("Mod waiting means the desktop app has not connected to a modded Horizon client. Launch the matching instance and join a dedicated server with the mod installed on both client and server.")))
+                    .child(card().child(section("In Horizon"))
+                        .child("/companion summon")
+                        .child("/companion inventory")
+                        .child("/companion say Can you give me 10 cobblestone?")))
                 .when(page == Page::Provider, |content| content
-            .child(card().child(section("Conversation provider"))
-                .child(div().flex().gap_2()
-                    .child(button("groq", "Groq", self.settings.backend == Backend::Groq).on_click(cx.listener(|this, _, window, cx| this.select_provider(Backend::Groq, window, cx))))
-                    .child(button("ollama", "Local Ollama", self.settings.backend == Backend::Ollama).on_click(cx.listener(|this, _, window, cx| this.select_provider(Backend::Ollama, window, cx)))))
-                .child(Input::new(&self.model))
-                .child(Input::new(&self.groq_key))
-                .child(div().text_xs().text_color(muted).child("Groq processes cloud requests. Ollama text runs on this computer.")))
-                )
+                    .child(self.render_provider_card(cx)))
                 .when(page == Page::Voice, |content| content
             .child(card().child(section("Voice"))
                 .child(div().flex().gap_2().flex_wrap()
@@ -509,8 +900,8 @@ impl Render for Panel {
                             .on_click(cx.listener(move |this, _, _, cx| { this.settings.microphone = Some(name.clone()); cx.notify(); }))
                     })))
                 .child(div().flex().items_center().gap_3().text_sm().child("Push-to-talk key").child(div().w(px(75.)).child(Input::new(&self.keybind)))))
+                .child(button("save-voice", "Save and test", true).on_click(cx.listener(|this, _, window, cx| this.save_test(window, cx))))
                 )
-                .when(page != Page::Companion, |content| content.child(button("save", "Save and test", true).on_click(cx.listener(|this, _, window, cx| this.save_test(window, cx)))))
                 .child(div().text_sm().text_color(muted).child(self.status.clone())))
     }
 }
@@ -620,29 +1011,4 @@ fn card() -> Div {
         .border_1()
         .border_color(rgb(0x39344e))
         .bg(rgb(0x1c1a2b))
-}
-
-fn launcher_path() -> PathBuf {
-    #[cfg(target_os = "windows")]
-    {
-        for (base, suffix) in [
-            (
-                "LOCALAPPDATA",
-                "Programs/Horizon Launcher/horizon-launcher.exe",
-            ),
-            ("USERPROFILE", "Downloads/horizon-launcher.exe"),
-        ] {
-            if let Some(path) = std::env::var_os(base)
-                .map(|base| Path::new(&base).join(suffix))
-                .filter(|path| path.is_file())
-            {
-                return path;
-            }
-        }
-        PathBuf::from("horizon-launcher.exe")
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Path::new("horizon-launcher").to_owned()
-    }
 }

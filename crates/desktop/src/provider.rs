@@ -8,6 +8,18 @@ use std::time::Duration;
 const GROQ: &str = "https://api.groq.com/openai/v1";
 const OLLAMA: &str = "http://127.0.0.1:11434";
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
+
+pub const GROQ_PRESETS: &[(&str, &str)] = &[
+    ("openai/gpt-oss-20b", "GPT-OSS 20B (Recommended)"),
+    ("openai/gpt-oss-120b", "GPT-OSS 120B"),
+    ("llama-3.3-70b-versatile", "Llama 3.3 70B"),
+];
+
+pub const OLLAMA_PRESETS: &[(&str, &str)] = &[
+    ("qwen3:4b", "Qwen 3 4B (Recommended)"),
+    ("qwen3:8b", "Qwen 3 8B"),
+    ("llama3.2:3b", "Llama 3.2 3B (Light)"),
+];
 const SYSTEM: &str = "You are the player's friendly game companion. \
 The permitted action objects are {\"action\":\"chat\",\"text\":\"short reply\"}, {\"action\":\"follow\"}, \
 {\"action\":\"stay\"}, {\"action\":\"stop\"}, {\"action\":\"inventory\"}, {\"action\":\"give_all\"}, {\"action\":\"defend\"}, {\"action\":\"attack\",\"mob\":\"minecraft:zombie\"}, \
@@ -57,6 +69,13 @@ impl Default for Settings {
 
 pub fn credential() -> Result<keyring::Entry, keyring::Error> {
     keyring::Entry::new("horizon-companion", "groq-api-key")
+}
+
+pub fn groq_key_present() -> bool {
+    credential()
+        .and_then(|entry| entry.get_password())
+        .is_ok_and(|key| !key.trim().is_empty())
+        || std::env::var("GROQ_API_KEY").is_ok_and(|key| !key.trim().is_empty())
 }
 
 pub struct Provider {
@@ -157,10 +176,71 @@ impl Provider {
         read_bytes(response)
     }
 
+    pub fn ollama_models(&self) -> Result<Vec<String>, String> {
+        let response = self
+            .http
+            .get(format!("{OLLAMA}/api/tags"))
+            .timeout(Duration::from_secs(2))
+            .send()
+            .map_err(|_| "Ollama is not running on this computer.".to_string())?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "Ollama returned HTTP {}",
+                response.status().as_u16()
+            ));
+        }
+        let payload = read_json(response)?;
+        let models = payload
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("name").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(models)
+    }
+
+    pub fn pull_ollama_model(&self, model: &str) -> Result<(), String> {
+        let model = model.trim();
+        if model.is_empty() {
+            return Err("Enter an Ollama model name first.".into());
+        }
+        let response = self
+            .http
+            .post(format!("{OLLAMA}/api/pull"))
+            .timeout(Duration::from_secs(600))
+            .json(&json!({"name": model, "stream": false}))
+            .send()
+            .map_err(|error| {
+                if error.is_timeout() {
+                    "Timed out waiting for Ollama to download the model.".to_string()
+                } else {
+                    "Could not reach Ollama. Make sure Ollama is installed and running.".to_string()
+                }
+            })?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "Ollama could not pull {model} (HTTP {}).",
+                response.status().as_u16()
+            ));
+        }
+        Ok(())
+    }
+
     fn groq(&self, route: &str) -> Result<RequestBuilder, String> {
         let key = credential()
             .and_then(|entry| entry.get_password())
-            .map_err(|_| "Set a Groq API key in the app first".to_string())?;
+            .ok()
+            .filter(|key| !key.trim().is_empty())
+            .or_else(|| {
+                std::env::var("GROQ_API_KEY")
+                    .ok()
+                    .filter(|key| !key.trim().is_empty())
+            })
+            .ok_or_else(|| "Set a Groq API key in the app first".to_string())?;
         Ok(self.http.post(format!("{GROQ}/{route}")).bearer_auth(key))
     }
 }

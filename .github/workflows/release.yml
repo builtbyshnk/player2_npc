@@ -2,52 +2,14 @@ name: Package release
 
 on:
   push:
-    tags: ['v0.1.*']
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  desktop:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2025, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v6
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libdbus-1-dev libfontconfig1-dev libvulkan-dev libwayland-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev patchelf
-      - run: rustup toolchain install 1.99.1 --profile minimal
-      - run: cargo +1.99.1 build --locked --release -p player2_npc
-      - if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -Path dist -ItemType Directory -Force
-          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
-          if (-not (Test-Path -LiteralPath $nsis)) { choco install nsis --yes }
-          & $nsis packaging/windows.nsi
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          mkdir -p dist AppDir/usr/share/doc/player2_npc
-          cp LICENSE AppDir/usr/share/doc/player2_npc/
-          curl --fail --silent --show-error --location https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage -o linuxdeploy.AppImage
-          chmod +x linuxdeploy.AppImage
-          APPIMAGE_EXTRACT_AND_RUN=1 OUTPUT=HorizonCompanion-linux-x86_64.AppImage ./linuxdeploy.AppImage \
-            --appdir AppDir --executable target/release/player2_npc \
-            --desktop-file packaging/player2_npc.desktop --icon-file packaging/player2_npc.svg --output appimage
-          mv HorizonCompanion-linux-x86_64.AppImage dist/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: desktop-${{ runner.os }}
-          path: dist/*
-          if-no-files-found: error
-
   native-mod:
-    if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -64,6 +26,49 @@ jobs:
           path: |
             mod/target/horizon-mod/*.hmod
             mod/target/horizon-mod/*.hnmod
+          if-no-files-found: error
+
+  desktop:
+    needs: [native-mod]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-mod
+          path: mod/target/horizon-mod
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libdbus-1-dev libfontconfig1-dev libvulkan-dev libwayland-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev patchelf
+      - run: rustup toolchain install 1.99.1 --profile minimal
+      - run: cargo +1.99.1 build --locked --release -p player2_npc
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -Path dist -ItemType Directory -Force
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          if (-not (Test-Path -LiteralPath $nsis)) { choco install nsis --yes }
+          & $nsis packaging/windows.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p dist AppDir/usr/share/doc/player2_npc AppDir/usr/share/player2_npc
+          cp LICENSE AppDir/usr/share/doc/player2_npc/
+          cp mod/target/horizon-mod/player2_npc.hmod AppDir/usr/share/player2_npc/
+          curl --fail --silent --show-error --location https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage -o linuxdeploy.AppImage
+          chmod +x linuxdeploy.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 OUTPUT=Player2NPC-linux-x86_64.AppImage ./linuxdeploy.AppImage \
+            --appdir AppDir --executable target/release/player2_npc \
+            --desktop-file packaging/player2_npc.desktop --icon-file packaging/player2_npc.svg --output appimage
+          mv Player2NPC-linux-x86_64.AppImage dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ runner.os }}
+          path: dist/*
           if-no-files-found: error
 
   draft-release:

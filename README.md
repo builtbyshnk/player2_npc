@@ -4,13 +4,18 @@ An AI teammate you can summon on a dedicated Horizon server and talk to in natur
 
 **Release status** — `v0.1.0` requires a successful native engine export and a two-player gameplay test. Use the source build instructions below for development.
 
-## Set up as a player
+## Download & Quick Start (Windows & Linux)
 
-1. Install [Horizon Launcher](https://playhorizon.dev/) and a Horizon instance on `nightly-2026-12-13-7ec3f5b`. Get the address of a dedicated Horizon server whose operator has installed the matching mod.
-2. Build the mod as described below and install `mod/target/horizon-mod/player2_npc.hmod` in your Horizon instance’s native mods folder. Enable it in Horizon Launcher, review the native-code dialog, build the mod, and launch the instance. Open **Player 2 NPC** and use **Find instances** to check your Horizon version.
-3. Pick **Groq** and enter your own API key, or start [Ollama](https://ollama.com/) locally and run `ollama pull qwen3:4b`. Click **Save and test** and keep the app open while playing.
-4. In game, run `/companion summon`. Stand nearby, open `/companion inventory`, and move at least ten cobblestone into the companion’s inventory.
-5. Close the menu and enter `/companion say Can you give me 10 cobblestone?` With room in your inventory, expect ten cobblestone and the reply “Transferred 10 of 10 requested cobblestone.”
+1. **Download the app** from [GitHub Releases](https://github.com/builtbyshnk/player2_npc/releases/latest):
+   - **Windows:** Download `Player2NPC-Setup-x64.exe` and run the installer.
+   - **Linux:** Download `Player2NPC-linux-x86_64.AppImage`, allow executing it (`chmod +x Player2NPC-linux-x86_64.AppImage`), and open it.
+2. **Set up AI (1 click)** on the **Quick Setup** screen:
+   - **Groq (Cloud):** Click **Get free Groq key**, paste your key, and click **Save & Test AI**.
+   - **Local Ollama:** Start [Ollama](https://ollama.com/) — Player 2 NPC detects it automatically and lets you download `qwen3:4b` inside the app with one click.
+3. **Connect Horizon (Official or Horizon Free):**
+   - Player 2 NPC auto-detects both **Official Horizon** and **Horizon Free** and scans your `nightly-2026-12-13-7ec3f5b` instances.
+   - Click **Install Mod (1-Click)**, then **Open Horizon Launcher**, enable the mod in Mods, and join a dedicated Horizon server running Player 2 NPC.
+4. **Play:** Keep the desktop app open and run `/companion summon` in game. Stand nearby, open `/companion inventory`, move at least ten cobblestone into the companion’s inventory, then try `/companion say Can you give me 10 cobblestone?`.
 
 For voice, select your microphone, turn on **Push-to-talk**, and save again. Hold the key while speaking and release it to send the request. Groq voice can also be used with Ollama text.
 

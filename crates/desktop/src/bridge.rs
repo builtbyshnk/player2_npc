@@ -36,9 +36,8 @@ pub fn start(directory: &Path, shared: Shared) -> io::Result<()> {
 fn horizon_free_directory() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
-        let config =
-            PathBuf::from(std::env::var_os("HOME")?).join(".local/share/horizon-free/config");
-        config.is_dir().then(|| config.join("horizon-companion"))
+        let root = PathBuf::from(std::env::var_os("HOME")?).join(".local/share/horizon-free");
+        root.is_dir().then(|| root.join("config/horizon-companion"))
     }
     #[cfg(not(target_os = "linux"))]
     {
