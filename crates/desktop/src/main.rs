@@ -14,7 +14,8 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme as _, Root, Sizable as _, Theme, ThemeMode, TitleBar, h_flex, v_flex,
+    ActiveTheme as _, InteractiveElementExt as _, Root, Sizable as _, Theme, ThemeMode, TitleBar,
+    h_flex, v_flex,
 };
 use gpui_kit::{prelude::*, *};
 use horizon::{
@@ -158,6 +159,7 @@ struct Panel {
     pulling_model: bool,
     talking: bool,
     show_ai_setup: bool,
+    titlebar_dragging: bool,
     server_connecting: bool,
     voice_tx: Option<mpsc::Sender<VoiceCommand>>,
     active_voice_tx: Arc<Mutex<Option<mpsc::Sender<VoiceCommand>>>>,
@@ -250,6 +252,7 @@ impl Panel {
             pulling_model: false,
             talking: false,
             show_ai_setup: false,
+            titlebar_dragging: false,
             server_connecting: false,
             voice_tx: None,
             active_voice_tx,
@@ -1090,7 +1093,7 @@ impl Panel {
 }
 
 impl Render for Panel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.shared.lock().unwrap().clone();
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
@@ -1125,33 +1128,145 @@ impl Render for Panel {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(
-                TitleBar::new().child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .justify_between()
-                        .pr_3()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("Player 2 NPC"),
-                                )
-                                .child(Tag::secondary().small().child("No Client Mod")),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(badge("AI", state.ready))
-                                .child(badge("Server", state.connected > 0)),
-                        ),
-                ),
+                h_flex()
+                    .id("custom-titlebar")
+                    .w_full()
+                    .h(px(36.))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .pl_4()
+                    .bg(cx.theme().title_bar)
+                    .border_b_1()
+                    .border_color(cx.theme().title_bar_border)
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_double_click(|_, window, _| window.zoom_window())
+                    .on_mouse_down_out(cx.listener(|this, _, _, _| {
+                        this.titlebar_dragging = false;
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| {
+                            this.titlebar_dragging = true;
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| {
+                            this.titlebar_dragging = false;
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, _, window, _| {
+                        if this.titlebar_dragging {
+                            this.titlebar_dragging = false;
+                            window.start_window_move();
+                        }
+                    }))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .justify_between()
+                            .pr_3()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Player 2 NPC"),
+                                    )
+                                    .child(Tag::secondary().small().child("No Client Mod")),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(badge("AI", state.ready))
+                                    .child(badge("Server", state.connected > 0)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .h_full()
+                            .flex_shrink_0()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id("win-min")
+                                    .window_control_area(WindowControlArea::Min)
+                                    .w(px(40.))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_sm()
+                                    .text_color(cx.theme().foreground)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().secondary))
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(|_, window, cx| {
+                                        cx.stop_propagation();
+                                        window.minimize_window();
+                                    })
+                                    .child("─"),
+                            )
+                            .child(
+                                div()
+                                    .id("win-max")
+                                    .window_control_area(WindowControlArea::Max)
+                                    .w(px(40.))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_sm()
+                                    .text_color(cx.theme().foreground)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().secondary))
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(|_, window, cx| {
+                                        cx.stop_propagation();
+                                        window.zoom_window();
+                                    })
+                                    .child(if window.is_maximized() { "❐" } else { "□" }),
+                            )
+                            .child(
+                                div()
+                                    .id("win-close")
+                                    .window_control_area(WindowControlArea::Close)
+                                    .w(px(40.))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_sm()
+                                    .text_color(cx.theme().foreground)
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(cx.theme().danger)
+                                            .text_color(cx.theme().danger_foreground)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(|_, window, cx| {
+                                        cx.stop_propagation();
+                                        window.remove_window();
+                                    })
+                                    .child("✕"),
+                            ),
+                    ),
             )
             .child(
                 h_flex()
