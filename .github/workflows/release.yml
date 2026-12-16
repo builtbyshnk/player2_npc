@@ -43,8 +43,8 @@ jobs:
           path: mod/target/horizon-mod
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libdbus-1-dev libfontconfig1-dev libvulkan-dev libwayland-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev patchelf
-      - run: rustup toolchain install 1.99.1 --profile minimal
-      - run: cargo +1.99.1 build --locked --release -p player2_npc
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: cargo +1.100.1 build --locked --release -p player2_npc
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
