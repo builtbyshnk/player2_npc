@@ -64,9 +64,9 @@ impl AssetSource for AppAssets {
             "solar/close-square-bold.svg" => {
                 Some(include_bytes!("../assets/icons/close-square-bold.svg"))
             }
-            "companion/default-skin.png" => {
-                Some(include_bytes!("../../../mod/assets/player2_npc/textures/entity/skin.png"))
-            }
+            "companion/default-skin.png" => Some(include_bytes!(
+                "../../../mod/assets/player2_npc/textures/entity/skin.png"
+            )),
             "companion/default-preview.png" => {
                 static DEFAULT_PREVIEW: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
                 let bytes = DEFAULT_PREVIEW.get_or_init(|| {
@@ -1894,11 +1894,11 @@ fn companion_preview(skin_path: Option<PathBuf>, name: String, cx: &App) -> Div 
                 .items_center()
                 .justify_between()
                 .child(Tag::success().small().child("LIVE PREVIEW"))
-                .child(
-                    Tag::secondary()
-                        .small()
-                        .child(if is_custom { "Custom PNG" } else { "Default Skin" }),
-                ),
+                .child(Tag::secondary().small().child(if is_custom {
+                    "Custom PNG"
+                } else {
+                    "Default Skin"
+                })),
         )
         .child(
             div()
