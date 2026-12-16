@@ -55,11 +55,25 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
+            {
+                let theme = Theme::global_mut(cx);
+                theme.font_family = "Source Code Pro".into();
+                theme.mono_font_family = "Source Code Pro".into();
+            }
             cx.text_system()
-                .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
-                    "../assets/Lexend.ttf"
-                ))])
-                .expect("load Lexend font");
+                .add_fonts(vec![
+                    std::borrow::Cow::Borrowed(include_bytes!(
+                        "../assets/SourceCodePro-Regular.otf"
+                    )),
+                    std::borrow::Cow::Borrowed(include_bytes!(
+                        "../assets/SourceCodePro-Medium.otf"
+                    )),
+                    std::borrow::Cow::Borrowed(include_bytes!(
+                        "../assets/SourceCodePro-Semibold.otf"
+                    )),
+                    std::borrow::Cow::Borrowed(include_bytes!("../assets/SourceCodePro-Bold.otf")),
+                ])
+                .expect("load Source Code Pro fonts");
             cx.activate(true);
             let active_voice_tx: Arc<Mutex<Option<mpsc::Sender<VoiceCommand>>>> =
                 Arc::new(Mutex::new(None));
@@ -1105,7 +1119,8 @@ impl Render for Panel {
         let ptt_key = self.keybind.read(cx).value().trim().to_ascii_uppercase();
         v_flex()
             .id("app")
-            .font_family("Lexend")
+            .font_family("Source Code Pro")
+            .font_weight(FontWeight::MEDIUM)
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
