@@ -202,6 +202,22 @@ fn handle_client(stream: TcpStream) {
     let Ok(hello) = transport.read_msg::<ClientMessage>() else {
         return;
     };
+    // Older desktop builds send the manual entry as AuthPlayer, even for a link code.
+    let hello = match hello {
+        ClientMessage::AuthPlayer { version, player }
+            if BRIDGE
+                .lock()
+                .unwrap()
+                .codes
+                .contains_key(&player.trim().to_ascii_uppercase()) =>
+        {
+            ClientMessage::Link {
+                version,
+                code: player,
+            }
+        }
+        other => other,
+    };
     let (uuid, reply) = match hello {
         ClientMessage::AuthPlayer { version, player } => {
             if version != VERSION {
@@ -214,6 +230,13 @@ fn handle_client(stream: TcpStream) {
             if key.is_empty() {
                 let _ = transport.write_msg(&ServerMessage::AuthError {
                     message: "Enter your Minecraft username first.".into(),
+                });
+                return;
+            }
+            if crate::player_bot::enabled(player.trim()) {
+                let _ = transport.write_msg(&ServerMessage::AuthError {
+                    message: "Use /companion link and enter the code instead of your username."
+                        .into(),
                 });
                 return;
             }
@@ -256,8 +279,7 @@ fn handle_client(stream: TcpStream) {
             bridge.codes.retain(|_, (_, _, expires)| *expires > now);
             let Some((uuid, player, _)) = bridge.codes.remove(&normalized) else {
                 let _ = transport.write_msg(&ServerMessage::AuthError {
-                    message: "Invalid or expired link code. Run /companion link in-game."
-                        .into(),
+                    message: "Invalid or expired link code. Run /companion link in-game.".into(),
                 });
                 return;
             };
@@ -276,8 +298,7 @@ fn handle_client(stream: TcpStream) {
             let bridge = BRIDGE.lock().unwrap();
             let Some((uuid, _)) = bridge.tokens.get(token.trim()).cloned() else {
                 let _ = transport.write_msg(&ServerMessage::AuthError {
-                    message: "Session expired. Run /companion link in-game to reconnect."
-                        .into(),
+                    message: "Session expired. Run /companion link in-game to reconnect.".into(),
                 });
                 return;
             };
@@ -316,7 +337,6 @@ fn handle_client(stream: TcpStream) {
     }
 
     let _ = transport.shutdown(Shutdown::Both);
-    let _ = writer.join();
 
     let mut bridge = BRIDGE.lock().unwrap();
     if bridge
@@ -325,9 +345,10 @@ fn handle_client(stream: TcpStream) {
         .is_some_and(|(id, _)| *id == conn_id)
     {
         bridge.connections.remove(&uuid);
-        drop(bridge);
         server::receive_uuid(uuid, ClientMessage::Ready { ready: false });
     }
+    drop(bridge);
+    let _ = writer.join();
 }
 
 fn entropy_bytes() -> [u8; 32] {

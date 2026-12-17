@@ -105,3 +105,21 @@ fn configuration_and_play_use_their_own_packet_states() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn managed_updates_require_one_mode_and_three_finite_coordinates() {
+    assert_eq!(
+        parse_control("true -42.5 64 11"),
+        Some((true, [-42.5, 64., 11.]))
+    );
+    assert_eq!(parse_control("false 1 2 3"), Some((false, [1., 2., 3.])));
+    for input in [
+        "true 0 NaN 0",
+        "true 0 3",
+        "stop 1 2 3",
+        "true 1 2 3 4",
+        "true 1 2 1e300",
+    ] {
+        assert_eq!(parse_control(input), None);
+    }
+}

@@ -1,5 +1,6 @@
 //! Loopback-only Horizon player client.
 mod follow;
+mod mining;
 mod session;
 mod terrain;
 use horizon_protocol::{

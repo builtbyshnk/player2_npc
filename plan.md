@@ -15,7 +15,7 @@ The first goal is to see a second named player join a disposable Horizon world, 
 1. **Local login probe (complete).** Use loopback only and a disposable offline test server. Check handshake, identity, compression and login acknowledgement with a mock peer. Pass the acknowledged connection to the configuration phase. An encryption request must stop the probe without credentials.
 2. **Visible player (protocol verification).** Complete configuration, negotiate supported packs, handle spawn, teleport acknowledgement, chunk batches and keep-alives. Verify from a second client that the name, player model and held item appear, stay connected for five minutes and disappear on quit. Verify skin separately.
 3. **Authenticated session.** Keep production online mode enabled. Use a separate authorized Minecraft profile and normal session authentication, secure credential storage, expiry handling and explicit sign-out. Test duplicate identities, rejected joins and reconnect. If a second account is unacceptable, evaluate engine-native replication separately. SDK fake players alone lack normal network participation.
-4. **Survival controls (local follow prototype working).** Implement collision-aware movement at game tick cadence, bounded turning, gravity, jumps, reach, line of sight and server corrections. No flight, teleport shortcuts or world edits. Verify the skills below first through deterministic commands, then through text and voice.
+4. **Survival controls (local follow prototype working).** Implement collision-aware movement at game tick cadence, bounded turning, gravity, jumps, reach, line of sight and server corrections. Use ordinary movement for navigation. While following, allow automatic recall at 128 horizontal blocks or more. Use `/companion tp` for manual recall. Use player actions for mining. Verify the skills below first through deterministic commands, then through text and voice.
 5. **Construction.** Convert a house request to a bounded blueprint. Preview footprint and material counts. Check occupied blocks, permissions and access. Schedule supports, walls, doors, roof and lighting. Walk, equip, aim, swing and place one block at a time. Verify block state and inventory changes. Resume from observed blocks after interruption.
 6. **Rollout.** Add opt-in player mode. Test two owners, death, dimension changes, restarts and inventory persistence on Windows and Linux. Plan explicit item migration with rollback before retiring the husk.
 
@@ -95,3 +95,11 @@ The disposable peaceful survival server used the same Nightly and loopback port 
 | Target quit and rejoined | Stopped mid-walk, stayed still across server samples, then resumed after Observer returned with a new entity ID. |
 
 These were headless tests. Visual animation and following a human-controlled client still need a graphical check.
+
+## Managed survival milestone
+
+See [PlayerTwo commands](docs/player-bot.md) for the managed bridge. The standalone observer above has no bridge recovery. Update the bot binary and server extension together.
+
+Local headless Horizon tests used a disposable survival world. PlayerTwo mined dirt by hand, selected an iron pickaxe for stone, picked up cobblestone and three loose apples, and transferred individual items in both directions. Cancelling a log break left the block intact. Missing tools and full inventory stopped mining before removal.
+
+With the revised follow policy, a creative owner probe moved 37 blocks horizontally across a wall and 133 blocks up. PlayerTwo stayed on its side for six seconds. `/companion tp` brought it to the platform beneath the owner. A subsequent 260-block move triggered automatic recall. Console positioning simulated flight. Graphical flight and animation checks remain open.

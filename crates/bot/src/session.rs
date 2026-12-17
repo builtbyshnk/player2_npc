@@ -16,6 +16,13 @@ fn configure(client: &mut Connection) -> Result<()> {
     loop {
         let (id, data) = client.recv()?;
         let reply = match C::decode(id, &data)? {
+            C::ResourcePackPush(p) if p.required => {
+                return Err("required resource pack is unsupported".into());
+            }
+            C::ResourcePackPush(p) => S::ResourcePack(cfg::ResourcePackResponse {
+                id: p.id,
+                action: 1,
+            }),
             C::SelectKnownPacks(_) => S::SelectKnownPacks(cfg::SelectKnownPacks { packs: vec![] }),
             C::KeepAlive(p) => S::KeepAlive(p),
             C::Ping(p) => S::Pong(p),
@@ -90,6 +97,19 @@ impl Spawn {
     }
 }
 
+fn parse_control(line: &str) -> Option<(bool, [f64; 3])> {
+    let mut parts = line.split_whitespace();
+    let walking = parts.next()?.parse().ok()?;
+    let mut pos = [0_f64; 3];
+    for n in &mut pos {
+        *n = parts.next()?.parse().ok()?;
+        if !n.is_finite() || n.abs() > 30_000_000. {
+            return None;
+        }
+    }
+    parts.next().is_none().then_some((walking, pos))
+}
+
 pub fn run(
     mut client: Connection,
     name: &str,
@@ -99,6 +119,37 @@ pub fn run(
         sync::mpsc::{RecvTimeoutError, sync_channel},
         time::{Duration, Instant},
     };
+    // A supervised bot only accepts movement controls over the parent's private pipe.
+    let managed = std::env::var_os("PLAYER2_MANAGED").is_some();
+    let mut walking = !managed;
+    let mut dig = None;
+    let mut miner = crate::mining::Miner::default();
+    let mut last_control = Instant::now();
+    let mut respawning = false;
+    let mut last_respawn = None;
+    let (controls, commands) = sync_channel(4);
+    if managed {
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lines().map_while(std::result::Result::ok) {
+                let control = if let Some(d) = crate::mining::Dig::parse(&line) {
+                    (false, [0.; 3], false, Some(d))
+                } else {
+                    let pickup = line.starts_with("pickup ");
+                    let Some((walk, pos)) =
+                        parse_control(line.strip_prefix("pickup ").unwrap_or(&line))
+                    else {
+                        continue;
+                    };
+                    (walk, pos, pickup, None)
+                };
+                if controls.send(control).is_err() {
+                    return;
+                }
+            }
+            // The engine exited or closed our pipe.
+            std::process::exit(0);
+        });
+    }
     configure(&mut client)?;
     let (mut reader, mut client) = client.split();
     let (tx, rx) = sync_channel(64);
@@ -123,8 +174,24 @@ pub fn run(
                 && let Some(f) = follow.as_mut()
                 && let Some(p) = spawn.pose.as_mut()
             {
-                if let Some(m) = f.tick(p) {
+                for (enabled, pos, pickup, task) in commands.try_iter() {
+                    f.set_pickup(pickup);
+                    dig = task;
+                    walking = enabled;
+                    last_control = Instant::now();
+                    // The server's owner UUID is authoritative even when the game
+                    // omits the owner's spawn packet during a long-distance summon.
+                    f.tracked = Some((-1, pos));
+                }
+                if respawning || (managed && last_control.elapsed() > Duration::from_millis(500)) {
+                    dig = None;
+                    walking = false;
+                }
+                if let Some(m) = f.tick_controlled(p, walking) {
                     client.send(&Out::MovePlayerPosRot(m).encode())?;
+                }
+                for packet in miner.tick(p, dig) {
+                    client.send(&packet.encode())?;
                 }
                 client.send(&Out::ClientTickEnd(Empty).encode())?;
             }
@@ -168,9 +235,41 @@ pub fn run(
                 | id::REMOVE_ENTITIES
                 | id::SET_EQUIPMENT
                 | id::START_CONFIGURATION
+                | id::SET_HEALTH
+                | id::PLAYER_COMBAT_KILL
                 | id::RESPAWN
         ) {
             match In::decode(packet, &data)? {
+                In::SetHealth(p) if p.health > 0. => {}
+                In::SetHealth(_) | In::PlayerCombatKill(_) => {
+                    if managed && !respawning {
+                        client.send(
+                            &Out::ClientCommand(play::ClientCommand { action: 0 }).encode(),
+                        )?;
+                        respawning = true;
+                        walking = false;
+                    }
+                }
+                In::Respawn(p)
+                    if managed && respawning && p.spawn.dimension == "minecraft:overworld" =>
+                {
+                    if last_respawn.is_some_and(|t: Instant| t.elapsed() < Duration::from_secs(30))
+                    {
+                        return Err("repeated deaths, summon again in a safe place".into());
+                    }
+                    last_respawn = Some(Instant::now());
+                    respawning = false;
+                    spawn = Spawn {
+                        player_id: spawn.player_id,
+                        ..Spawn::default()
+                    };
+                    players.clear();
+                    if let Some(f) = follow.as_mut() {
+                        f.reset();
+                        f.tracked = None;
+                        f.terrain.clear_chunks();
+                    }
+                }
                 In::Login(p) => {
                     if follow.is_some() && p.spawn.dimension != "minecraft:overworld" {
                         return Err("following requires the Overworld".into());
@@ -178,6 +277,8 @@ pub fn run(
                     spawn.player_id = Some(p.player_id);
                 }
                 In::PlayerPosition(p) => {
+                    dig = None;
+                    miner = Default::default();
                     if let Some(f) = follow.as_mut() {
                         f.reset();
                         println!("Server position {:?}", p.position);
@@ -218,7 +319,8 @@ pub fn run(
                             "Spawned {n} entity={} kind={} position={:?}",
                             p.id, p.kind, p.position
                         );
-                        if let Some(f) = follow.as_mut()
+                        if !managed
+                            && let Some(f) = follow.as_mut()
                             && *n == f.target
                         {
                             f.tracked = Some((p.id, p.position));

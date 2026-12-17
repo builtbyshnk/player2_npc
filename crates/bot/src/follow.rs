@@ -11,6 +11,7 @@ pub struct Follow {
     step: Option<Pos>,
     velocity: f64,
     cooldown: u8,
+    pickup: bool,
 }
 
 impl Follow {
@@ -33,19 +34,42 @@ impl Follow {
         }
     }
 
+    pub fn set_pickup(&mut self, value: bool) {
+        if self.pickup != value {
+            self.pickup = value;
+            self.route.clear();
+            self.cooldown = 0;
+        }
+    }
     pub fn reset(&mut self) {
         self.step = None;
         self.velocity = 0.;
         self.route.clear();
         self.cooldown = 0;
     }
+    #[cfg(test)]
     pub fn tick(&mut self, p: &mut AcceptTeleportation) -> Option<MovePlayerPosRot> {
+        self.tick_controlled(p, true)
+    }
+
+    pub fn tick_controlled(
+        &mut self,
+        p: &mut AcceptTeleportation,
+        walking: bool,
+    ) -> Option<MovePlayerPosRot> {
+        if !walking && self.velocity == 0. {
+            self.reset();
+            return None;
+        }
         let here = [p.x, p.y, p.z].map(|n| n.floor() as i32);
         if self.step.is_none() {
             let (_, target) = self.tracked?;
             let goal = target.map(|n| n.floor() as i32);
             let distance = (target[0] - p.x).hypot(target[2] - p.z);
-            if !self.terrain.stand(here) || (distance <= 2.25 && (p.y - target[1]).abs() < 1.1) {
+            if !self.terrain.stand(here)
+                || (distance <= (if self.pickup { 0.45 } else { 2.25 })
+                    && (p.y - target[1]).abs() < 1.1)
+            {
                 self.route.clear();
                 return None;
             }
@@ -64,7 +88,7 @@ impl Follow {
                     return None;
                 }
                 self.goal = Some(goal);
-                self.route = self.terrain.path(here, goal);
+                self.route = self.terrain.path_to(here, goal, self.pickup);
                 if self.route.is_empty() {
                     self.cooldown = 8;
                     return None;

@@ -1,6 +1,8 @@
 mod bridge_server;
+mod player_bot;
 mod protocol;
 mod server;
+mod skills;
 
 use mod_api::*;
 use protocol::ServerMessage;
@@ -23,6 +25,7 @@ impl Hooks for CompanionMod {
     fn register_commands(&self, _: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
         event.commands.extend([
             Command::new("companion summon"),
+            Command::new("companion tp"),
             Command::new("companion dismiss"),
             Command::new("companion inventory"),
             Command::new("companion stop"),
@@ -47,6 +50,14 @@ impl Hooks for CompanionMod {
         }
     }
 
+    fn player_login_start(&self, event: &mut PlayerLoginStartEvent<'_>) -> Flow {
+        if player_bot::admit(event.name) {
+            Flow::Continue
+        } else {
+            Flow::Cancel
+        }
+    }
+
     fn player_logged_in(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedInEvent<'_>) {
         server::login(host, event.player);
     }
@@ -64,7 +75,15 @@ impl Hooks for CompanionMod {
     }
 
     fn player_died(&self, _: &mut dyn ServerHost, event: &mut PlayerDiedEvent<'_>) {
-        server::dismiss(event.player);
+        if event.player != player_bot::ID {
+            server::dismiss(event.player);
+        }
+    }
+
+    fn player_respawned(&self, _: &mut dyn ServerHost, event: &mut PlayerRespawnedEvent<'_>) {
+        if event.player == player_bot::ID {
+            player_bot::respawned();
+        }
     }
 
     fn server_started(&self, _: &mut dyn ServerHost, event: &mut ServerStartedEvent) {
@@ -74,7 +93,8 @@ impl Hooks for CompanionMod {
         }
     }
 
-    fn server_stopped(&self, _: &mut dyn ServerHost, _: &mut ServerStoppedEvent) {
+    fn server_stopped(&self, host: &mut dyn ServerHost, _: &mut ServerStoppedEvent) {
+        player_bot::shutdown(host);
         bridge_server::stop();
         server::set_dedicated(false);
     }

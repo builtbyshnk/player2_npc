@@ -91,6 +91,9 @@ impl Terrain {
     fn classify(&self, id: i32) -> Cell {
         self.states.get(id as usize).copied().unwrap_or(Cell::Avoid)
     }
+    pub fn clear_chunks(&mut self) {
+        self.columns.clear();
+    }
     pub fn forget(&mut self, pos: [i32; 2]) {
         self.columns.remove(&pos);
     }
@@ -151,11 +154,12 @@ impl Terrain {
 
     // A* with octile distance. The goal includes the four adjacent spaces.
     // Return the route backwards so the next waypoint can be popped in O(1).
-    pub fn path(&self, start: Pos, goal: Pos) -> Vec<Pos> {
+    pub fn path_to(&self, start: Pos, goal: Pos, exact: bool) -> Vec<Pos> {
         let distance = |[x, y, z]: Pos| {
             let dx = (x - goal[0]).abs();
             let dz = (z - goal[2]).abs();
-            (10 * dx.max(dz) + 4 * dx.min(dz) - 10).max(0) + 10 * (y - goal[1]).abs()
+            (10 * dx.max(dz) + 4 * dx.min(dz) - if exact { 0 } else { 10 }).max(0)
+                + 10 * (y - goal[1]).abs()
         };
         let mut queue = BinaryHeap::from([Reverse((0, 0, start))]);
         let mut seen = HashMap::from([(start, (0, start))]);
@@ -231,12 +235,12 @@ mod tests {
         let mut t = platform();
         t.update([4, 64, 2], 2);
         t.update([5, 63, 2], 0);
-        let path = t.path([2, 64, 2], [9, 64, 2]);
+        let path = t.path_to([2, 64, 2], [9, 64, 2], false);
         assert!(!path.is_empty());
         assert!(!path.contains(&[4, 64, 2]) && !path.contains(&[5, 64, 2]));
         assert!(!t.stand([16, 64, 2]));
         t.forget([0, 0]);
-        assert!(t.path([2, 64, 2], [9, 64, 2]).is_empty());
+        assert!(t.path_to([2, 64, 2], [9, 64, 2], false).is_empty());
     }
 
     #[test]

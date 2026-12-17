@@ -1,3 +1,4 @@
+use crate::player_bot;
 use crate::protocol::{
     ClientMessage, GameContext, Intent, MAX_PROMPT, Prompt, ServerMessage, valid_text,
 };
@@ -163,7 +164,7 @@ pub fn receive_uuid(uuid: u128, input: ClientMessage) {
         }
         ClientMessage::Transcript { text }
             if session.ready
-                && session.body.is_some()
+                && (session.body.is_some() || player_bot::active(uuid))
                 && session.input.is_none()
                 && valid_text(&text, MAX_PROMPT) =>
         {
@@ -262,9 +263,23 @@ pub fn command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>) ->
     }
     let outcome = match sub.as_str() {
         "summon" => summon(host, player),
+        "tp" if player_bot::active(player.uuid()) => summon(host, player),
+        "tp" => Err("Use /companion summon to bring PlayerTwo online first."),
         "dismiss" => {
             dismiss(player.uuid());
             Ok("Companion put away.")
+        }
+        "stop" if player_bot::active(player.uuid()) => {
+            outcome(host, player, player_bot::order(player.uuid(), false));
+            return Flow::Cancel;
+        }
+        "inventory" if player_bot::active(player.uuid()) => {
+            outcome(
+                host,
+                player,
+                player_bot::request(player.uuid(), crate::skills::Job::Menu),
+            );
+            return Flow::Cancel;
         }
         "stop" => {
             stop_order(host, player);
@@ -309,6 +324,16 @@ pub fn command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>) ->
 }
 
 fn summon(host: &mut dyn ServerHost, player: PlayerRef) -> Result<&'static str, &'static str> {
+    if player_bot::enabled(&player.name(host).unwrap_or_default()) {
+        if !OWNER
+            .get_existing(host, Holder::Player(player.uuid()))
+            .map_err(|_| "Companion settings unavailable.")?
+            .unwrap_or(true)
+        {
+            return Err("An operator disabled your companion.");
+        }
+        return player_bot::summon(host, player);
+    }
     let position = player
         .entity()
         .position(host)
@@ -395,6 +420,7 @@ fn configure(host: &mut dyn ServerHost, player: PlayerRef, mob: MobRef) {
 }
 
 pub fn dismiss(owner: u128) {
+    player_bot::dismiss(owner);
     let mut state = STATE.lock().unwrap();
     if let Some(session) = state.players.get_mut(&owner) {
         session.pending = None;
@@ -417,6 +443,7 @@ fn travel_order(order: Order) -> Option<Order> {
 
 /// Follow the owner across dimensions without reusing a stale entity handle.
 pub fn change_dimension(owner: u128) {
+    player_bot::dismiss(owner);
     let mut state = STATE.lock().unwrap();
     if let Some(session) = state.players.get_mut(&owner) {
         session.pending = None;
@@ -468,7 +495,7 @@ fn tell(host: &mut dyn ServerHost, player: PlayerRef, text: impl Into<String>) {
     let _ = player.tell(host, Text::literal(format!("[Companion] {}", text.into())));
 }
 
-fn outcome(host: &mut dyn ServerHost, player: PlayerRef, text: String) {
+pub(crate) fn outcome(host: &mut dyn ServerHost, player: PlayerRef, text: String) {
     tell(host, player, text.clone());
     send(host, player, &ServerMessage::Outcome { text });
 }
@@ -611,7 +638,13 @@ fn game_context(host: &mut dyn ServerHost, player: PlayerRef, current: Body) -> 
         Some(2) => "minecraft:the_end".to_string(),
         _ => "unknown".to_string(),
     };
-    let to_block_pos = |pos: [f64; 3]| [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
+    let to_block_pos = |pos: [f64; 3]| {
+        [
+            pos[0].floor() as i32,
+            pos[1].floor() as i32,
+            pos[2].floor() as i32,
+        ]
+    };
     let player_pos = player.entity().position(host).map(to_block_pos);
     let companion_pos = current.entity.position(host).map(to_block_pos);
     let biome = player_pos.and_then(|pos| current.level.biome_at(host, pos));
@@ -674,7 +707,28 @@ fn begin(host: &mut dyn ServerHost, player: PlayerRef, text: String) -> Result<(
     if !valid_text(&text, MAX_PROMPT) {
         return Err("Enter a short, single-line message.");
     }
-    let current = body(player.uuid()).ok_or("Summon your companion first.")?;
+    let network = player_bot::active(player.uuid());
+    if network {
+        if let Some(job) = crate::skills::Job::parse(&text) {
+            outcome(host, player, player_bot::request(player.uuid(), job?));
+            return Ok(());
+        }
+        match text.trim().to_ascii_lowercase().as_str() {
+            "follow" | "follow me" | "come" | "come here" => {
+                outcome(host, player, player_bot::order(player.uuid(), true));
+                return Ok(());
+            }
+            "stay" | "stop" | "wait" | "stay here" => {
+                outcome(host, player, player_bot::order(player.uuid(), false));
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    let current = body(player.uuid());
+    if current.is_none() && !network {
+        return Err("Summon your companion first.");
+    }
     let now = Instant::now();
     let request = {
         let mut state = STATE.lock().unwrap();
@@ -694,8 +748,12 @@ fn begin(host: &mut dyn ServerHost, player: PlayerRef, text: String) -> Result<(
         session.last_prompt = Some(now);
         request
     };
-    let (aimed, targets) = targets(host, player, current.level);
-    let context = game_context(host, player, current);
+    let (aimed, targets, context) = if let Some(current) = current {
+        let (aimed, targets) = targets(host, player, current.level);
+        (aimed, targets, Some(game_context(host, player, current)))
+    } else {
+        (None, Vec::new(), None)
+    };
     let message = ServerMessage::Prompt(Prompt {
         request,
         text,
@@ -708,7 +766,7 @@ fn begin(host: &mut dyn ServerHost, player: PlayerRef, text: String) -> Result<(
             .take(48)
             .map(|target| target.kind.clone())
             .collect(),
-        context: Some(context),
+        context,
     });
     if !send(host, player, &message) {
         return Err("Could not reach the Player 2 NPC client mod.");
@@ -801,7 +859,12 @@ fn hostile(kind: &str) -> bool {
     )
 }
 
-fn near(host: &dyn ServerHost, player: PlayerRef, entity: EntityRef, distance: f64) -> bool {
+pub(crate) fn near(
+    host: &dyn ServerHost,
+    player: PlayerRef,
+    entity: EntityRef,
+    distance: f64,
+) -> bool {
     if player.level(host) != entity.level(host) {
         return false;
     }
@@ -819,7 +882,7 @@ fn near(host: &dyn ServerHost, player: PlayerRef, entity: EntityRef, distance: f
         })
 }
 
-fn squared_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(crate) fn squared_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     a.into_iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum()
 }
 
@@ -841,7 +904,7 @@ fn hazardous_block(id: &str) -> bool {
 }
 
 /// Find loaded, dry, supported space; never place the companion inside a block or in mid-air.
-fn safe_catch_up_position(
+pub(crate) fn safe_catch_up_position(
     host: &dyn ServerHost,
     level: LevelRef,
     owner: [f64; 3],
@@ -1270,7 +1333,60 @@ mod tests {
     }
 }
 
+fn network_input(host: &mut dyn ServerHost, player: PlayerRef) {
+    let owner = player.uuid();
+    let (input, reply) = {
+        let mut state = STATE.lock().unwrap();
+        let Some(session) = state.players.get_mut(&owner) else {
+            return;
+        };
+        let done = session
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.answer.is_some() || Instant::now() >= p.expires);
+        (
+            session.input.take(),
+            if done { session.pending.take() } else { None },
+        )
+    };
+    if let Some(p) = reply {
+        let text = match p.answer.filter(|_| Instant::now() < p.expires) {
+            Some(Ok(Intent::Follow {})) => player_bot::order(owner, true),
+            Some(Ok(Intent::Stay {} | Intent::Stop {})) => player_bot::order(owner, false),
+            Some(Ok(Intent::Chat { text })) => text,
+            Some(Ok(Intent::Inventory {})) => player_bot::request(owner, crate::skills::Job::List),
+            Some(Ok(Intent::GiveAll {})) => player_bot::request(
+                owner,
+                crate::skills::Job::Transfer {
+                    item: None,
+                    limit: u32::MAX,
+                    deposit: false,
+                },
+            ),
+            Some(Ok(Intent::Transfer { item, count })) => player_bot::request(
+                owner,
+                crate::skills::Job::Transfer {
+                    item: Some(item),
+                    limit: u32::from(count),
+                    deposit: false,
+                },
+            ),
+            Some(Ok(_)) => "PlayerTwo supports follow, stay, mining, inventory and chat.".into(),
+            _ => "No reply from the provider.".into(),
+        };
+        outcome(host, player, text);
+    }
+    if let Some(input) = input
+        && let Err(error) = begin(host, player, input)
+    {
+        tell(host, player, error);
+    }
+}
+
 pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
+    if let Some(player) = player_bot::tick(host, level) {
+        network_input(host, player);
+    }
     let (cleanup, owners) = {
         let mut state = STATE.lock().unwrap();
         let mut cleanup = Vec::new();
