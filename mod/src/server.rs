@@ -1416,8 +1416,8 @@ pub(crate) fn safe_catch_up_position(
 ) -> Option<[f64; 3]> {
     let [x, y, z] = owner.map(|v| v.floor() as i32);
     let [min_x, min_z, max_x, max_z] = level.world_border(host)?;
-    for radius in 2i32..=4 {
-        for dy in [0, 1, -1, 2, -2] {
+    for radius in [2i32, 3, 4, 1] {
+        for dy in [0, 1, -1, 2, -2, 3, -3] {
             for dx in -radius..=radius {
                 for dz in -radius..=radius {
                     if dx.abs().max(dz.abs()) != radius {

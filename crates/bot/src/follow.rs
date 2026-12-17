@@ -11,6 +11,7 @@ pub struct Follow {
     step: Option<Pos>,
     velocity: f64,
     cooldown: u8,
+    stalled_ticks: u8,
     pickup: bool,
 }
 
@@ -46,6 +47,7 @@ impl Follow {
         self.velocity = 0.;
         self.route.clear();
         self.cooldown = 0;
+        self.stalled_ticks = 0;
     }
     #[cfg(test)]
     pub fn tick(&mut self, p: &mut AcceptTeleportation) -> Option<MovePlayerPosRot> {
@@ -99,21 +101,36 @@ impl Follow {
             let (_, target) = self.tracked?;
             let goal = target.map(|n| n.floor() as i32);
             let distance = (target[0] - p.x).hypot(target[2] - p.z);
-            if !self.terrain.stand(here)
-                || (distance <= (if self.pickup { 0.45 } else { 2.25 })
-                    && (p.y - target[1]).abs() < 1.1)
-            {
+            let stop_dist = if self.pickup { 0.45 } else { 2.25 };
+            if distance <= stop_dist && (p.y - target[1]).abs() < 1.1 {
                 self.route.clear();
                 return None;
             }
-            if self.goal != Some(goal)
+            let Some(start) = (if self.terrain.stand(here) {
+                Some(here)
+            } else {
+                self.terrain.snap_stand(here)
+            }) else {
+                self.route.clear();
+                return None;
+            };
+            let goal_drift = self.goal.map_or(i32::MAX, |prev| {
+                (prev[0] - goal[0])
+                    .abs()
+                    .max((prev[1] - goal[1]).abs())
+                    .max((prev[2] - goal[2]).abs())
+            });
+            let replan_threshold = if distance < 6.0 { 2 } else { 3 };
+            if goal_drift >= replan_threshold
                 || self
                     .route
                     .last()
-                    .is_some_and(|&next| !self.terrain.edge(here, next))
+                    .is_some_and(|&next| !self.terrain.edge(start, next))
             {
                 self.route.clear();
-                self.cooldown = 0;
+                if goal_drift >= 4 {
+                    self.cooldown = 0;
+                }
             }
             if self.route.is_empty() {
                 if self.cooldown > 0 {
@@ -121,34 +138,43 @@ impl Follow {
                     return None;
                 }
                 self.goal = Some(goal);
-                self.route = self.terrain.path_to(here, goal, self.pickup);
+                self.route = self.terrain.path_to(start, goal, self.pickup);
                 if self.route.is_empty() {
                     self.cooldown = 8;
                     return None;
                 }
                 println!(
-                    "Following {} from {here:?} toward {goal:?} via {} steps",
+                    "Following {} from {start:?} toward {goal:?} via {} steps",
                     self.target,
                     self.route.len()
                 );
             }
             let next = self.route.pop()?;
             self.step = Some(next);
-            if next[1] > here[1] {
+            self.stalled_ticks = 0;
+            let climbing = next[0] == start[0]
+                && next[2] == start[2]
+                && (self.terrain.is_climbable(start) || self.terrain.is_climbable(next));
+            let gap_jump = (next[0] - start[0]).abs().max((next[2] - start[2]).abs()) > 1;
+            if (!climbing && next[1] > start[1]) || gap_jump {
                 self.velocity = 0.42;
                 println!("Jump to {next:?}");
             }
         }
         let [x, y, z] = self.step?;
-        // Never start crossing a newly opened hole or a newly blocked landing.
-        if self.velocity == 0. && !self.terrain.stand([x, y, z]) {
-            self.reset();
-            return None;
-        }
         let floor = f64::from(y);
         let dx = x as f64 + 0.5 - p.x;
         let dz = z as f64 + 0.5 - p.z;
         let dist = dx.hypot(dz);
+        let climbing = dist <= 0.75
+            && (self.terrain.is_climbable(here) || self.terrain.is_climbable([x, y, z]))
+            && (p.y - floor).abs() > 0.001;
+        // Never start crossing a newly opened hole or a newly blocked landing.
+        if self.velocity == 0. && !climbing && p.y <= floor + 0.05 && !self.terrain.stand([x, y, z])
+        {
+            self.reset();
+            return None;
+        }
         if dist > 0.001 {
             let angle = (-dx).atan2(dz).to_degrees() as f32;
             let turn = (angle - p.yaw + 180.).rem_euclid(360.) - 180.;
@@ -165,25 +191,42 @@ impl Follow {
         let in_water =
             self.terrain
                 .in_water([p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]);
-        if in_water && pos[1] < floor + 0.1 {
-            self.velocity = self.velocity.max(0.18);
+        if climbing {
+            self.velocity = 0.;
+            let dy = floor - pos[1];
+            pos[1] += dy.clamp(-0.15, 0.15);
+        } else {
+            if in_water && pos[1] < floor + 0.1 {
+                self.velocity = self.velocity.max(0.18);
+            }
+            if self.velocity != 0. {
+                let raw_y = p.y + self.velocity;
+                let mut next_y = if self.velocity < 0. && dist <= 0.65 {
+                    raw_y.max(floor)
+                } else {
+                    raw_y
+                };
+                if next_y > p.y && !self.terrain.clear([p.x, next_y, p.z]) {
+                    next_y = if p.y >= floor && self.terrain.clear([p.x, floor, p.z]) {
+                        floor
+                    } else {
+                        p.y
+                    };
+                    self.velocity = 0.;
+                } else {
+                    self.velocity = if in_water {
+                        (self.velocity - 0.04) * 0.85
+                    } else {
+                        (self.velocity - 0.08) * 0.98
+                    };
+                }
+                pos[1] = next_y;
+            }
         }
-        if self.velocity != 0. {
-            pos[1] = (p.y + self.velocity).max(if self.velocity < 0. { floor } else { p.y });
-            self.velocity = if in_water {
-                (self.velocity - 0.04) * 0.85
-            } else {
-                (self.velocity - 0.08) * 0.98
-            };
-        }
-        let target_dist = self
-            .tracked
-            .map(|(_, t)| (t[0] - p.x).hypot(t[2] - p.z))
-            .unwrap_or(0.0);
         let step_speed = if in_water {
             0.15
-        } else if !self.pickup && target_dist > 6.5 {
-            0.27
+        } else if dist > 1.2 {
+            0.26
         } else {
             0.21
         };
@@ -192,20 +235,39 @@ impl Follow {
         if self.terrain.clear(candidate) {
             pos = candidate;
         }
-        if pos[1] > floor && self.velocity == 0. && dist <= 0.45 {
+        if !climbing && pos[1] > floor && self.velocity == 0. && dist <= 0.45 {
             self.velocity = -0.0784;
         }
-        if pos[1] <= floor && self.velocity <= 0. {
+        if !climbing
+            && pos[1] <= floor
+            && self.velocity <= 0.
+            && (dist <= 0.65
+                || self
+                    .terrain
+                    .stand([pos[0].floor() as i32, y, pos[2].floor() as i32]))
+        {
             pos[1] = floor;
             self.velocity = 0.;
         }
-        if !self.terrain.clear(pos) || pos == [p.x, p.y, p.z] && dist > 0.001 {
+        if !self.terrain.clear(pos) {
             self.reset();
             return None;
         }
+        if pos == [p.x, p.y, p.z] && (dist > 0.001 || (pos[1] - floor).abs() > 0.001) {
+            self.stalled_ticks = self.stalled_ticks.saturating_add(1);
+            if self.stalled_ticks >= 14 {
+                self.reset();
+                self.cooldown = 4;
+            }
+            return None;
+        }
+        self.stalled_ticks = 0;
         [p.x, p.y, p.z] = pos;
-        if (p.x - x as f64 - 0.5).hypot(p.z - z as f64 - 0.5) < 0.001 && p.y == floor {
+        if (p.x - x as f64 - 0.5).hypot(p.z - z as f64 - 0.5) < 0.001 && (p.y - floor).abs() < 0.001
+        {
+            p.y = floor;
             self.step = None;
+            self.velocity = 0.;
         }
         Some(MovePlayerPosRot {
             x: p.x,

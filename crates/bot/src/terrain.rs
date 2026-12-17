@@ -16,6 +16,7 @@ enum Cell {
     Open,
     Solid,
     Water,
+    Climbable,
     Avoid,
 }
 
@@ -90,6 +91,31 @@ fn is_passable_non_solid(name: &str) -> bool {
         || name.ends_with("_sign")
         || name.ends_with("_wall_sign")
         || name.ends_with("_hanging_sign")
+        || matches!(
+            name,
+            "cave_vines"
+                | "cave_vines_plant"
+                | "hanging_roots"
+                | "spore_blossom"
+                | "sculk_vein"
+                | "small_dripleaf"
+                | "big_dripleaf_stem"
+                | "torchflower"
+                | "pitcher_plant"
+        )
+}
+
+fn is_climbable_block(name: &str) -> bool {
+    matches!(
+        name,
+        "ladder"
+            | "vine"
+            | "twisting_vines"
+            | "twisting_vines_plant"
+            | "weeping_vines"
+            | "weeping_vines_plant"
+            | "scaffolding"
+    )
 }
 
 fn is_walkable_surface(name: &str) -> bool {
@@ -149,6 +175,8 @@ impl Terrain {
                     | "bubble_column"
             ) {
                 Cell::Avoid
+            } else if is_climbable_block(name) {
+                Cell::Climbable
             } else if matches!(
                 name,
                 "water" | "seagrass" | "tall_seagrass" | "kelp" | "kelp_plant"
@@ -214,11 +242,15 @@ impl Terrain {
             .copied()
             .unwrap_or(Cell::Avoid)
     }
+    fn passable(cell: Cell) -> bool {
+        matches!(cell, Cell::Open | Cell::Water | Cell::Climbable)
+    }
+
     pub fn clear(&self, [x, y, z]: [f64; 3]) -> bool {
         for i in [(x - 0.29999).floor() as i32, (x + 0.29999).floor() as i32] {
             for k in [(z - 0.29999).floor() as i32, (z + 0.29999).floor() as i32] {
                 for j in y.floor() as i32..=(y + 1.79999).floor() as i32 {
-                    if !matches!(self.cell([i, j, k]), Cell::Open | Cell::Water) {
+                    if !Self::passable(self.cell([i, j, k])) {
                         return false;
                     }
                 }
@@ -229,69 +261,164 @@ impl Terrain {
     pub fn in_water(&self, pos: Pos) -> bool {
         self.cell(pos) == Cell::Water
     }
+    pub fn is_climbable(&self, pos: Pos) -> bool {
+        self.cell(pos) == Cell::Climbable
+    }
     pub fn stand(&self, [x, y, z]: Pos) -> bool {
         let feet = self.cell([x, y, z]);
         let head = self.cell([x, y + 1, z]);
         let below = self.cell([x, y - 1, z]);
-        if !matches!(head, Cell::Open | Cell::Water) {
+        if !Self::passable(head) {
             return false;
         }
-        (feet == Cell::Open && matches!(below, Cell::Solid | Cell::Water))
-            || (feet == Cell::Water && matches!(below, Cell::Solid | Cell::Water))
+        feet == Cell::Climbable
+            || (matches!(feet, Cell::Open | Cell::Water)
+                && matches!(below, Cell::Solid | Cell::Water | Cell::Climbable))
     }
-    pub fn edge(&self, [x, y, z]: Pos, [i, j, k]: Pos) -> bool {
-        if i != x && k != z {
-            return j == y
-                && self.stand([i, y, z])
-                && self.stand([x, y, k])
-                && self.stand([i, j, k]);
+
+    /// Resolve a standable position near `pos` (handles slabs, stairs, edges, or mid-jump poses).
+    pub fn snap_stand(&self, pos: Pos) -> Option<Pos> {
+        if self.stand(pos) {
+            return Some(pos);
         }
+        for dy in [1, -1, -2, 2] {
+            let candidate = [pos[0], pos[1] + dy, pos[2]];
+            if self.stand(candidate) {
+                return Some(candidate);
+            }
+        }
+        for dy in [0, 1, -1] {
+            for dx in [-1, 0, 1] {
+                for dz in [-1, 0, 1] {
+                    if dx == 0 && dz == 0 {
+                        continue;
+                    }
+                    let candidate = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
+                    if self.stand(candidate) {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn edge(&self, [x, y, z]: Pos, [i, j, k]: Pos) -> bool {
         if !self.stand([i, j, k]) {
             return false;
         }
+        let dx = i - x;
+        let dz = k - z;
         let dy = j - y;
+        if dx == 0 && dz == 0 {
+            return match dy {
+                1 => {
+                    (self.is_climbable([x, y, z]) || self.is_climbable([i, j, k]))
+                        && Self::passable(self.cell([x, y + 2, z]))
+                }
+                -1 => self.is_climbable([x, y, z]) || self.is_climbable([i, j, k]),
+                _ => false,
+            };
+        }
+        if dx != 0 && dz != 0 {
+            return dx.abs() == 1
+                && dz.abs() == 1
+                && dy == 0
+                && self.stand([i, y, z])
+                && self.stand([x, y, k]);
+        }
+        // 1-block gap parkour jump along cardinal axis.
+        if dx.abs() == 2 || dz.abs() == 2 {
+            if !matches!(dy, 0 | 1) {
+                return false;
+            }
+            let mx = (x + i) / 2;
+            let mz = (z + k) / 2;
+            if self.stand([mx, y, mz]) {
+                return false;
+            }
+            let clear_mid = Self::passable(self.cell([mx, y, mz]))
+                && Self::passable(self.cell([mx, y + 1, mz]))
+                && Self::passable(self.cell([mx, y + 2, mz]));
+            let clear_head = Self::passable(self.cell([x, y + 2, z]))
+                && Self::passable(self.cell([i, y + 2, k]))
+                && (dy == 0
+                    || (Self::passable(self.cell([mx, y + 3, mz]))
+                        && Self::passable(self.cell([i, y + 3, k]))));
+            return clear_mid && clear_head;
+        }
+        if dx.abs() + dz.abs() != 1 {
+            return false;
+        }
         match dy {
             0 => true,
             1 => {
-                matches!(self.cell([x, y + 2, z]), Cell::Open | Cell::Water)
-                    && matches!(self.cell([i, j + 2, k]), Cell::Open | Cell::Water)
+                Self::passable(self.cell([x, y + 2, z])) && Self::passable(self.cell([i, j + 2, k]))
             }
-            -3..=-1 => {
-                (j + 1..=y + 1).all(|cy| matches!(self.cell([i, cy, k]), Cell::Open | Cell::Water))
+            -4..=-1 => (j + 1..=y + 1).all(|cy| Self::passable(self.cell([i, cy, k]))),
+            -12..=-5 => {
+                (self.in_water([i, j, k]) || self.in_water([i, j - 1, k]))
+                    && (j + 1..=y + 1).all(|cy| Self::passable(self.cell([i, cy, k])))
             }
             _ => false,
         }
     }
 
-    // A* with octile distance. The goal includes the four adjacent spaces.
+    // A* with 3D octile distance. Falls back to the closest reachable node on partial paths.
     // Return the route backwards so the next waypoint can be popped in O(1).
     pub fn path_to(&self, start: Pos, goal: Pos, exact: bool) -> Vec<Pos> {
-        let distance = |[x, y, z]: Pos| {
-            let dx = (x - goal[0]).abs();
-            let dz = (z - goal[2]).abs();
-            (10 * dx.max(dz) + 4 * dx.min(dz) - if exact { 0 } else { 10 }).max(0)
-                + 10 * (y - goal[1]).abs()
+        const MAX_NODES: usize = 24_576;
+        let Some(start) = (if self.stand(start) {
+            Some(start)
+        } else {
+            self.snap_stand(start)
+        }) else {
+            return vec![];
         };
-        let mut queue = BinaryHeap::from([Reverse((0, 0, start))]);
+        let target = if self.stand(goal) {
+            goal
+        } else {
+            self.snap_stand(goal).unwrap_or(goal)
+        };
+        let distance = |[x, y, z]: Pos| {
+            let dx = (x - target[0]).abs();
+            let dz = (z - target[2]).abs();
+            (10 * dx.max(dz) + 4 * dx.min(dz) - if exact { 0 } else { 10 }).max(0)
+                + 10 * (y - target[1]).abs()
+        };
+        let start_h = distance(start);
+        let mut queue = BinaryHeap::from([Reverse((start_h, 0, start))]);
         let mut seen = HashMap::from([(start, (0, start))]);
+        let mut best_node = start;
+        let mut best_h = start_h;
+        let mut best_cost = 0;
+
         while let Some(Reverse((_, cost, p))) = queue.pop() {
-            if seen.len() > 8192 {
+            if seen.len() > MAX_NODES {
                 break;
             }
             if cost != seen[&p].0 {
                 continue;
             }
-            if distance(p) == 0 {
-                let mut route = vec![];
-                let mut node = p;
-                while node != start {
-                    route.push(node);
-                    node = seen[&node].1;
+            let h = distance(p);
+            if h < best_h || (h == best_h && cost < best_cost) {
+                best_node = p;
+                best_h = h;
+                best_cost = cost;
+            }
+            if h == 0 {
+                return Self::reconstruct_route(&seen, start, p);
+            }
+            for dy in [1, -1] {
+                let q = [p[0], p[1] + dy, p[2]];
+                let next = cost + 16;
+                if seen.get(&q).is_none_or(|&(c, _)| c > next) && self.edge(p, q) {
+                    seen.insert(q, (next, p));
+                    queue.push(Reverse((next + distance(q), next, q)));
                 }
-                return route;
             }
             for [dx, dz] in [
-                [1, 0],
+                [1i32, 0],
                 [-1, 0],
                 [0, 1],
                 [0, -1],
@@ -299,23 +426,37 @@ impl Terrain {
                 [-1, 1],
                 [1, -1],
                 [-1, -1],
+                [2, 0],
+                [-2, 0],
+                [0, 2],
+                [0, -2],
             ] {
-                for dy in [0, 1, -1, -2, -3] {
-                    if dx != 0 && dz != 0 && dy != 0 {
-                        continue;
-                    }
+                let parkour = dx.abs() == 2 || dz.abs() == 2;
+                let dy_list: &[i32] = if parkour {
+                    &[0, 1]
+                } else if dx != 0 && dz != 0 {
+                    &[0]
+                } else {
+                    &[0, 1, -1, -2, -3, -4, -5, -6, -7, -8, -9, -10, -11, -12]
+                };
+                for &dy in dy_list {
                     let q = [p[0] + dx, p[1] + dy, p[2] + dz];
-                    let water_penalty = if self.cell(q) == Cell::Water { 18 } else { 0 };
-                    let next = cost
-                        + water_penalty
-                        + match dy {
-                            1 => 26,
-                            -1 => 20,
-                            -2 => 28,
-                            -3 => 36,
+                    let water_penalty = if self.cell(q) == Cell::Water { 16 } else { 0 };
+                    let step_cost = if parkour {
+                        38 + if dy == 1 { 12 } else { 0 }
+                    } else {
+                        match dy {
+                            1 => 24,
+                            -1 => 16,
+                            -2 => 24,
+                            -3 => 34,
+                            -4 => 90,
+                            -12..=-5 => 40 + 4 * (-dy),
                             _ if dx != 0 && dz != 0 => 14,
                             _ => 10,
-                        };
+                        }
+                    };
+                    let next = cost + water_penalty + step_cost;
                     if seen.get(&q).is_some_and(|&(c, _)| c <= next) || !self.edge(p, q) {
                         continue;
                     }
@@ -324,7 +465,20 @@ impl Terrain {
                 }
             }
         }
+        if best_node != start && best_h + 20 <= start_h {
+            return Self::reconstruct_route(&seen, start, best_node);
+        }
         vec![]
+    }
+
+    fn reconstruct_route(seen: &HashMap<Pos, (i32, Pos)>, start: Pos, end: Pos) -> Vec<Pos> {
+        let mut route = vec![];
+        let mut node = end;
+        while node != start {
+            route.push(node);
+            node = seen[&node].1;
+        }
+        route
     }
 }
 
@@ -336,7 +490,13 @@ mod tests {
 
     fn platform() -> Terrain {
         let mut t = Terrain {
-            states: vec![Cell::Open, Cell::Solid, Cell::Avoid, Cell::Water],
+            states: vec![
+                Cell::Open,
+                Cell::Solid,
+                Cell::Avoid,
+                Cell::Water,
+                Cell::Climbable,
+            ],
             ..Terrain::default()
         };
         t.columns.insert([0, 0], vec![Cell::Open; 24 * 4096]);
@@ -457,5 +617,61 @@ mod tests {
         assert!(f.tick(&mut p).is_some());
         f.lost(42);
         assert!(f.tick(&mut p).is_none());
+    }
+
+    #[test]
+    fn climbs_step_under_cave_ceiling_and_advances_partial_paths() {
+        let (mut f, mut p) = walker();
+        for z in 0..16 {
+            f.terrain.update([5, 64, z], 1);
+            f.terrain.update([6, 64, z], 1);
+        }
+        // Low cave ceiling at y + 3 over the start column before the step-up.
+        f.terrain.update([4, 67, 3], 1);
+        f.tracked = Some((42, [7.5, 65., 3.5]));
+        for _ in 0..60 {
+            f.tick(&mut p);
+            assert!(f.terrain.clear([p.x, p.y, p.z]));
+        }
+        assert!(p.x >= 5.5 && p.y >= 65.0);
+
+        // Partial path advances toward unreachable elevated cave ledge instead of stalling.
+        let mut t = platform();
+        for x in 10..16 {
+            for z in 0..16 {
+                t.update([x, 64, z], 1);
+                t.update([x, 65, z], 1);
+                t.update([x, 66, z], 1);
+            }
+        }
+        let partial = t.path_to([2, 64, 3], [13, 67, 3], false);
+        assert!(!partial.is_empty());
+        assert!(partial.first().unwrap()[0] >= 8);
+    }
+
+    #[test]
+    fn climbs_ladders_and_jumps_one_block_gaps() {
+        let mut t = platform();
+        // Ladder column up a cave shaft.
+        for y in 64..=67 {
+            t.update([5, y, 4], 4);
+        }
+        for x in 6..=9 {
+            t.update([x, 67, 4], 1);
+        }
+        let climb = t.path_to([3, 64, 4], [8, 68, 4], false);
+        assert!(!climb.is_empty());
+        assert!(climb.contains(&[5, 67, 4]));
+
+        // 1-block gap across a pit.
+        let (mut f, mut p) = walker();
+        for z in 0..16 {
+            f.terrain.update([5, 63, z], 0);
+        }
+        for _ in 0..90 {
+            f.tick(&mut p);
+            assert!(f.terrain.clear([p.x, p.y, p.z]));
+        }
+        assert!(p.x >= 9.0 && (p.y - 64.0).abs() < 0.01);
     }
 }

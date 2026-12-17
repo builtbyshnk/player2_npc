@@ -740,12 +740,15 @@ fn tick_slot(host: &mut dyn ServerHost, level: LevelRef, identity: &Slot) -> Opt
                 }
             }
         }
+        if !bot.walking {
+            bot.recovery.reset_far();
+        }
         if bot.walking
             && let Some(body) = host.player(identity.id).map(|p| p.entity())
             && let Some(at) = body.position(host)
             && bot.recovery.needed(at, target, Instant::now())
-            && let Some(safe) =
-                safe_catch_up_position(host, level, ground_target(host, level, target))
+            && let Some(safe) = safe_catch_up_position(host, level, target)
+                .or_else(|| safe_catch_up_position(host, level, ground_target(host, level, target)))
             && body.teleport_to(host, safe, None)
         {
             body.set_velocity(host, [0.; 3]);
@@ -775,24 +778,38 @@ fn ground_target(host: &dyn ServerHost, level: LevelRef, owner: [f64; 3]) -> [f6
     [x, hit.location[1], z]
 }
 
-const RECALL_DISTANCE: f64 = 128.0;
+const RECALL_DISTANCE: f64 = 164.0;
+const FAR_RECALL_DISTANCE: f64 = 16.0;
+const FAR_RECALL_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 struct Recovery {
     retry: Option<Instant>,
+    far_since: Option<Instant>,
 }
 impl Recovery {
+    fn reset_far(&mut self) {
+        self.far_since = None;
+    }
+
     fn needed(&mut self, at: [f64; 3], goal: [f64; 3], now: Instant) -> bool {
-        // Hovering overhead and getting stuck should never trigger a recall.
-        if (at[0] - goal[0]).hypot(at[2] - goal[2]) < RECALL_DISTANCE
-            || self.retry.is_some_and(|t| now < t)
-        {
+        let dist_sq =
+            (at[0] - goal[0]).powi(2) + (at[1] - goal[1]).powi(2) + (at[2] - goal[2]).powi(2);
+        if dist_sq < FAR_RECALL_DISTANCE * FAR_RECALL_DISTANCE {
+            self.far_since = None;
+            return false;
+        }
+        let far_since = *self.far_since.get_or_insert(now);
+        let timed_out = now.duration_since(far_since) >= FAR_RECALL_TIMEOUT;
+        let too_far = dist_sq >= RECALL_DISTANCE * RECALL_DISTANCE;
+        if (!too_far && !timed_out) || self.retry.is_some_and(|t| now < t) {
             return false;
         }
         self.retry = Some(now + Duration::from_secs(2));
         true
     }
     fn landed(&mut self, now: Instant) {
+        self.far_since = None;
         self.retry = Some(now + Duration::from_secs(15));
     }
 }
@@ -801,32 +818,40 @@ impl Recovery {
 mod tests {
     use super::*;
     #[test]
-    fn stalls_and_altitude_never_trigger_recall() {
+    fn moderate_distance_waits_for_five_minute_timeout() {
         let mut r = Recovery::default();
         let now = Instant::now();
-        for seconds in [0, 3, 30, 300] {
-            for x in [0., 7., 18., 100., 127.99] {
-                assert!(!r.needed(
-                    [0., 70., 0.],
-                    [x, 310., 0.],
-                    now + Duration::from_secs(seconds)
-                ));
-            }
-        }
+        // Close range resets and never triggers recall.
+        assert!(!r.needed([0., 70., 0.], [10., 70., 0.], now));
+        // 80 blocks deep in a cave (< 164): waits up to 5 minutes, then auto-teleports.
+        let deep_cave = [20., -10., 0.];
+        assert!(!r.needed([0., 70., 0.], deep_cave, now));
+        assert!(!r.needed([0., 70., 0.], deep_cave, now + Duration::from_secs(299)));
+        assert!(r.needed([0., 70., 0.], deep_cave, now + Duration::from_secs(300)));
+        // Returning within follow range clears the 5-minute timer.
+        r.landed(now + Duration::from_secs(300));
+        assert!(!r.needed([0., 70., 0.], deep_cave, now + Duration::from_secs(320)));
+        assert!(!r.needed([0., 70., 0.], [5., 70., 0.], now + Duration::from_secs(321)));
+        assert!(!r.needed([0., 70., 0.], deep_cave, now + Duration::from_secs(322)));
+        assert!(!r.needed([0., 70., 0.], deep_cave, now + Duration::from_secs(621)));
+        assert!(r.needed([0., 70., 0.], deep_cave, now + Duration::from_secs(622)));
     }
 
     #[test]
-    fn distant_recall_limits_retries_and_repeated_teleports() {
+    fn distant_recall_triggers_at_164_blocks_3d_and_rate_limits() {
         let mut r = Recovery::default();
         let now = Instant::now();
         let at = [0., 70., 0.];
-        let goal = [0., 70., -128.];
+        assert!(!r.needed(at, [0., 70., -163.9], now));
+        let goal = [0., 70., -164.];
         assert!(r.needed(at, goal, now));
         assert!(!r.needed(at, goal, now + Duration::from_secs(1)));
         assert!(r.needed(at, goal, now + Duration::from_secs(2)));
         r.landed(now + Duration::from_secs(2));
         assert!(!r.needed(at, goal, now + Duration::from_secs(16)));
         assert!(r.needed(at, goal, now + Duration::from_secs(17)));
+        // Vertical cave/mountain separation >= 164 blocks also triggers immediate recall.
+        assert!(r.needed([0., 70., 0.], [0., 234., 0.], now + Duration::from_secs(40)));
     }
 }
 
