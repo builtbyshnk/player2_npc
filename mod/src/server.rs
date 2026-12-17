@@ -70,6 +70,9 @@ struct Session {
     last_prompt: Option<Instant>,
     name: Option<String>,
     name_dirty: bool,
+    skin: Option<(String, Option<String>)>,
+    appearance_dirty: bool,
+    last_refresh: Option<Instant>,
     travel: Option<Order>,
     travel_retry: Option<Instant>,
 }
@@ -160,6 +163,19 @@ pub fn receive_uuid(uuid: u128, input: ClientMessage) {
             if session.name.as_deref() != Some(name.as_str()) {
                 session.name = Some(name);
                 session.name_dirty = true;
+                session.appearance_dirty = true;
+            }
+        }
+        ClientMessage::SetSkin { value, signature }
+            if crate::protocol::valid_skin(value.as_deref(), signature.as_deref()) =>
+        {
+            let skin = (
+                value.unwrap_or_else(|| "eyJ0ZXh0dXJlcyI6e319".into()),
+                signature,
+            );
+            if session.skin.as_ref() != Some(&skin) {
+                session.skin = Some(skin);
+                session.appearance_dirty = true;
             }
         }
         ClientMessage::Transcript { text }
@@ -1333,7 +1349,43 @@ mod tests {
     }
 }
 
-fn network_input(host: &mut dyn ServerHost, player: PlayerRef) {
+pub(crate) fn apply_appearance(
+    host: &mut dyn ServerHost,
+    owner: u128,
+    bot: PlayerRef,
+    joined: bool,
+) {
+    let (name, skin) = {
+        let mut state = STATE.lock().unwrap();
+        let Some(session) = state.players.get_mut(&owner) else {
+            return;
+        };
+        if !joined
+            && (!session.appearance_dirty
+                || session
+                    .last_refresh
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(2)))
+        {
+            return;
+        }
+        session.appearance_dirty = false;
+        session.last_refresh = Some(Instant::now());
+        (session.name.clone(), session.skin.clone())
+    };
+    if let Some(name) = name {
+        let label = format!("[Bot] {name}");
+        bot.set_nickname(host, Some(&label));
+        bot.entity()
+            .set_custom_name(host, Some(Text::literal(label)));
+    }
+    if let Some((value, signature)) = skin
+        && bot.set_profile_property(host, "textures", &value, signature.as_deref())
+    {
+        bot.refresh(host);
+    }
+}
+
+pub(crate) fn network_input(host: &mut dyn ServerHost, player: PlayerRef) {
     let owner = player.uuid();
     let (input, reply) = {
         let mut state = STATE.lock().unwrap();
@@ -1384,9 +1436,7 @@ fn network_input(host: &mut dyn ServerHost, player: PlayerRef) {
 }
 
 pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
-    if let Some(player) = player_bot::tick(host, level) {
-        network_input(host, player);
-    }
+    player_bot::tick(host, level);
     let (cleanup, owners) = {
         let mut state = STATE.lock().unwrap();
         let mut cleanup = Vec::new();

@@ -75,15 +75,13 @@ impl Hooks for CompanionMod {
     }
 
     fn player_died(&self, _: &mut dyn ServerHost, event: &mut PlayerDiedEvent<'_>) {
-        if event.player != player_bot::ID {
+        if !player_bot::is_bot(event.player) {
             server::dismiss(event.player);
         }
     }
 
     fn player_respawned(&self, _: &mut dyn ServerHost, event: &mut PlayerRespawnedEvent<'_>) {
-        if event.player == player_bot::ID {
-            player_bot::respawned();
-        }
+        player_bot::respawned(event.player);
     }
 
     fn server_started(&self, _: &mut dyn ServerHost, event: &mut ServerStartedEvent) {

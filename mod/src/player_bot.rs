@@ -1,4 +1,4 @@
-//! Optional single-owner player slot for a dedicated, offline, whitelisted Overworld.
+//! Optional per-owner player slots for a dedicated, offline, whitelisted Overworld.
 use crate::server::{outcome, safe_catch_up_position};
 use crate::skills::{Job, Step};
 use mod_api::{ClipBlock, ClipFluid, LevelRef, PlayerRef, ServerHost, Text};
@@ -12,12 +12,31 @@ use std::{
     time::{Duration, Instant},
 };
 
-const NAME: &str = "PlayerTwo";
-// Java UUID.nameUUIDFromBytes("OfflinePlayer:PlayerTwo")
-pub const ID: u128 = 0xc4b25999677f39e1bd5e172e451bb84d;
+use md5::{Digest, Md5};
+
+fn offline_id(name: &str) -> u128 {
+    let mut hash = Md5::digest(format!("OfflinePlayer:{name}"));
+    hash[6] = (hash[6] & 15) | 0x30;
+    hash[8] = (hash[8] & 63) | 0x80;
+    u128::from_be_bytes(hash.into())
+}
+
+struct Slot {
+    owner: String,
+    owner_id: u128,
+    name: String,
+    id: u128,
+    admit: AtomicBool,
+    respawned: AtomicBool,
+    bot: Mutex<Option<Bot>>,
+}
+
 #[derive(serde::Deserialize)]
 struct Config {
-    owner: String,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    companions: std::collections::BTreeMap<String, String>,
     executable: String,
     resources: String,
     port: u16,
@@ -31,14 +50,65 @@ static CONFIG: LazyLock<Option<Config>> = LazyLock::new(|| {
         Err(_) => None,
     }
 });
-static RESPAWNED: AtomicBool = AtomicBool::new(false);
-pub fn respawned() {
-    RESPAWNED.store(true, Ordering::Release);
+fn slots(config: &Config) -> Result<Vec<Slot>, &'static str> {
+    let mut seen = std::collections::HashSet::new();
+    let mut result = vec![];
+    for (owner, name) in config
+        .owner
+        .iter()
+        .map(|o| (o.as_str(), "PlayerTwo"))
+        .chain(
+            config
+                .companions
+                .iter()
+                .map(|(o, n)| (o.as_str(), n.as_str())),
+        )
+    {
+        for value in [owner, name] {
+            if !(1..=16).contains(&value.len())
+                || !value
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                || !seen.insert(value.to_ascii_lowercase())
+            {
+                return Err("Use distinct, valid player and bot usernames.");
+            }
+        }
+        result.push(Slot {
+            owner: owner.into(),
+            owner_id: offline_id(owner),
+            name: name.into(),
+            id: offline_id(name),
+            admit: AtomicBool::new(false),
+            respawned: AtomicBool::new(false),
+            bot: Mutex::new(None),
+        });
+    }
+    Ok(result)
 }
-static ADMIT: AtomicBool = AtomicBool::new(false);
-static SLOT: Mutex<Option<Bot>> = Mutex::new(None);
+static SLOTS: LazyLock<Vec<Slot>> = LazyLock::new(|| {
+    CONFIG
+        .as_ref()
+        .and_then(|c| {
+            slots(c)
+                .map_err(|e| eprintln!("player2-bot.json: {e}"))
+                .ok()
+        })
+        .unwrap_or_default()
+});
+fn owned(owner: u128) -> Option<&'static Slot> {
+    SLOTS.iter().find(|s| s.owner_id == owner)
+}
+pub fn is_bot(id: u128) -> bool {
+    SLOTS.iter().any(|s| s.id == id)
+}
+pub fn respawned(id: u128) {
+    if let Some(s) = SLOTS.iter().find(|s| s.id == id) {
+        s.respawned.store(true, Ordering::Release);
+    }
+}
 struct Bot {
-    owner: u128,
+    identity: &'static Slot,
     child: Child,
     controls: std::sync::mpsc::SyncSender<String>,
     job: Option<Job>,
@@ -51,21 +121,16 @@ struct Bot {
     closing: bool,
 }
 pub fn enabled(name: &str) -> bool {
-    CONFIG
-        .as_ref()
-        .is_some_and(|c| c.owner.eq_ignore_ascii_case(name))
-}
-pub fn reserved(name: &str) -> bool {
-    CONFIG.is_some() && name.eq_ignore_ascii_case(NAME)
+    SLOTS.iter().any(|s| s.owner.eq_ignore_ascii_case(name))
 }
 pub fn admit(name: &str) -> bool {
-    !reserved(name) || (name == NAME && ADMIT.swap(false, Ordering::AcqRel))
+    SLOTS
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(name))
+        .is_none_or(|s| s.name == name && s.admit.swap(false, Ordering::AcqRel))
 }
 pub fn active(owner: u128) -> bool {
-    SLOT.lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|b| b.owner == owner && !b.closing)
+    owned(owner).is_some_and(|s| s.bot.lock().unwrap().as_ref().is_some_and(|b| !b.closing))
 }
 
 impl Bot {
@@ -89,22 +154,23 @@ impl Bot {
         }
     }
     fn close(&mut self) {
-        ADMIT.store(false, Ordering::Release);
+        self.identity.admit.store(false, Ordering::Release);
         self.closing = true;
 
         let _ = self.child.kill();
     }
     fn unlist(&mut self, host: &mut dyn ServerHost) {
-        if self.listed && host.whitelist_remove(ID) {
+        if self.listed && host.whitelist_remove(self.identity.id) {
             self.listed = false;
         }
     }
 }
 pub fn summon(host: &mut dyn ServerHost, player: PlayerRef) -> Result<&'static str, &'static str> {
     let config = CONFIG.as_ref().ok_or("Player bot not configured.")?;
-    let mut slot = SLOT.lock().unwrap();
+    let identity = owned(player.uuid()).ok_or("Check the exact owner name in player2-bot.json.")?;
+    let mut slot = identity.bot.lock().unwrap();
     if let Some(bot) = slot.as_mut() {
-        if bot.owner == player.uuid() && !bot.closing {
+        if !bot.closing {
             bot.placed = false;
             bot.started = Instant::now();
             bot.walking = true;
@@ -115,15 +181,15 @@ pub fn summon(host: &mut dyn ServerHost, player: PlayerRef) -> Result<&'static s
     if player.level(host) != host.levels().list_levels().first().copied() {
         return Err("Summon PlayerTwo in the Overworld.");
     }
-    if host.player(ID).is_some() || !host.whitelist_add(ID, NAME) {
+    if host.player(identity.id).is_some() || !host.whitelist_add(identity.id, &identity.name) {
         return Err("PlayerTwo's slot is unavailable. Check the server whitelist.");
     }
-    RESPAWNED.store(false, Ordering::Release);
-    ADMIT.store(true, Ordering::Release);
+    identity.respawned.store(false, Ordering::Release);
+    identity.admit.store(true, Ordering::Release);
     let child = Process::new(&config.executable)
         .arg(config.port.to_string())
-        .arg(NAME)
-        .arg(&config.owner)
+        .arg(&identity.name)
+        .arg(&identity.owner)
         .arg(&config.resources)
         .env("PLAYER2_MANAGED", "1")
         .stdin(Stdio::piped())
@@ -131,8 +197,8 @@ pub fn summon(host: &mut dyn ServerHost, player: PlayerRef) -> Result<&'static s
     let mut child = match child {
         Ok(child) => child,
         Err(e) => {
-            ADMIT.store(false, Ordering::Release);
-            host.whitelist_remove(ID);
+            identity.admit.store(false, Ordering::Release);
+            host.whitelist_remove(identity.id);
             eprintln!("PlayerTwo launch: {e}");
             return Err("PlayerTwo could not start.");
         }
@@ -151,7 +217,7 @@ pub fn summon(host: &mut dyn ServerHost, player: PlayerRef) -> Result<&'static s
         job: None,
         next_update: Instant::now(),
         recovery: Recovery::default(),
-        owner: player.uuid(),
+        identity,
         child,
         started: Instant::now(),
         placed: false,
@@ -162,8 +228,8 @@ pub fn summon(host: &mut dyn ServerHost, player: PlayerRef) -> Result<&'static s
     Ok("PlayerTwo is joining.")
 }
 pub fn request(owner: u128, job: Job) -> String {
-    if let Some(bot) = SLOT.lock().unwrap().as_mut()
-        && bot.owner == owner
+    if let Some(identity) = owned(owner)
+        && let Some(bot) = identity.bot.lock().unwrap().as_mut()
         && bot.placed
         && !bot.closing
     {
@@ -177,9 +243,8 @@ pub fn request(owner: u128, job: Job) -> String {
     "Wait until PlayerTwo has joined.".into()
 }
 pub fn order(owner: u128, walk: bool) -> String {
-    let mut slot = SLOT.lock().unwrap();
-    if let Some(bot) = slot.as_mut()
-        && bot.owner == owner
+    if let Some(identity) = owned(owner)
+        && let Some(bot) = identity.bot.lock().unwrap().as_mut()
         && !bot.closing
     {
         bot.control(walk);
@@ -193,28 +258,40 @@ pub fn order(owner: u128, walk: bool) -> String {
     "Summon PlayerTwo first.".into()
 }
 pub fn dismiss(owner: u128) {
-    if let Some(bot) = SLOT.lock().unwrap().as_mut()
-        && (bot.owner == owner || owner == ID)
+    if let Some(identity) = SLOTS.iter().find(|s| s.owner_id == owner || s.id == owner)
+        && let Some(bot) = identity.bot.lock().unwrap().as_mut()
     {
         bot.close();
     }
 }
 pub fn shutdown(host: &mut dyn ServerHost) {
-    if let Some(mut bot) = SLOT.lock().unwrap().take() {
-        bot.close();
-        bot.unlist(host);
-        let _ = bot.child.wait();
+    for identity in SLOTS.iter() {
+        if let Some(mut bot) = identity.bot.lock().unwrap().take() {
+            bot.close();
+            bot.unlist(host);
+            let _ = bot.child.wait();
+        }
+    }
+}
+pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
+    for identity in SLOTS.iter() {
+        if let Some(owner) = tick_slot(host, level, identity) {
+            if let Some(bot) = host.player(identity.id) {
+                crate::server::apply_appearance(host, owner.uuid(), bot, false);
+            }
+            crate::server::network_input(host, owner);
+        }
     }
 }
 
-pub fn tick(host: &mut dyn ServerHost, level: LevelRef) -> Option<PlayerRef> {
-    let mut slot = SLOT.lock().unwrap();
+fn tick_slot(host: &mut dyn ServerHost, level: LevelRef, identity: &Slot) -> Option<PlayerRef> {
+    let mut slot = identity.bot.lock().unwrap();
     let bot = slot.as_mut()?;
     let owner = host
-        .player(bot.owner)
+        .player(identity.owner_id)
         .filter(|p| p.level(host) == Some(level));
     if bot.child.try_wait().ok().flatten().is_some() {
-        ADMIT.store(false, Ordering::Release);
+        identity.admit.store(false, Ordering::Release);
         bot.unlist(host);
         let notify = !bot.closing;
         *slot = None;
@@ -232,7 +309,7 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef) -> Option<PlayerRef> {
         return None;
     }
     let player = owner?;
-    if RESPAWNED.swap(false, Ordering::AcqRel) {
+    if identity.respawned.swap(false, Ordering::AcqRel) {
         bot.placed = false;
         bot.started = Instant::now();
     }
@@ -251,7 +328,7 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef) -> Option<PlayerRef> {
             );
             return None;
         }
-        let entity = host.player(ID)?;
+        let entity = host.player(identity.id)?;
         bot.unlist(host);
         if !entity
             .address(host)?
@@ -275,9 +352,10 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef) -> Option<PlayerRef> {
         bot.control(bot.walking);
         bot.update(target);
         drop(slot);
+        crate::server::apply_appearance(host, player.uuid(), entity, true);
         outcome(host, player, "PlayerTwo is here.".into());
     } else if let Some(job) = bot.job.as_mut() {
-        let entity = host.player(ID)?;
+        let entity = host.player(identity.id)?;
         match job.tick(host, player, entity, level) {
             Step::Control(line) => {
                 let _ = bot.controls.try_send(line);
@@ -293,7 +371,7 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef) -> Option<PlayerRef> {
         }
     } else {
         if bot.walking
-            && let Some(body) = host.player(ID).map(|p| p.entity())
+            && let Some(body) = host.player(identity.id).map(|p| p.entity())
             && let Some(at) = body.position(host)
             && bot.recovery.needed(at, target, Instant::now())
             && let Some(safe) =
@@ -379,5 +457,23 @@ mod tests {
         r.landed(now + Duration::from_secs(2));
         assert!(!r.needed(at, goal, now + Duration::from_secs(16)));
         assert!(r.needed(at, goal, now + Duration::from_secs(17)));
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+    #[test]
+    fn distinct_logins_preserve_existing_inventory_identity() {
+        let mut config:Config=serde_json::from_str(r#"{"owner":"Alice","companions":{"Bob":"BobBot"},"port":25565,"executable":"bot","resources":"."}"#).unwrap();
+        let entries = slots(&config).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, 0xc4b25999677f39e1bd5e172e451bb84d);
+        assert_ne!(entries[0].id, entries[1].id);
+        assert_ne!(entries[0].owner_id, entries[1].owner_id);
+        for name in ["ALICE", "playertwo", "Bob", "invalid name"] {
+            config.companions.insert("Bob".into(), name.into());
+            assert!(slots(&config).is_err());
+        }
     }
 }

@@ -1,6 +1,6 @@
 # PlayerTwo follow and survival skills
 
-This experimental server extension is for a dedicated **offline, whitelisted Horizon 26.3 test server** running in a Linux container. It supports one designated owner per world. Other allowed players keep the original companion. It does not migrate or expose the husk inventory. Offline usernames do not authenticate Minecraft accounts. Keep existing online-mode servers authenticated.
+This experimental server extension is for a dedicated **offline, whitelisted Horizon 26.3 test server** running in a Linux container. Each configured owner has a separate bot and inventory. Keep login names stable to preserve saved inventories. Other allowed players keep the original companion. It does not migrate or expose the husk inventory. Offline usernames do not authenticate Minecraft accounts. Keep existing online-mode servers authenticated.
 
 ## In the game
 
@@ -35,6 +35,7 @@ Build the native server export as described in [hosting.md](hosting.md). Compile
 ```json
 {
   "owner": "ExamplePlayer",
+  "companions": {"SecondOwner": "SecondBot"},
   "port": 25565,
   "resources": "/opt/horizon/.local/horizon-client/26.3",
   "executable": "/data/player2-bot"

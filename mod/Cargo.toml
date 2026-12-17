@@ -8,6 +8,7 @@ license = "GPL-3.0-only"
 horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+md-5 = "0.10"
 
 [package.metadata.horizon-mod]
 id = "player2_npc"

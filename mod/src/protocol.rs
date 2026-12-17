@@ -10,6 +10,9 @@ pub const MAX_PROMPT: usize = 512;
 pub const MAX_REPLY: usize = 512;
 pub const MAX_COUNT: u16 = 1728;
 
+pub const DEFAULT_SKIN_VALUE: &str = "ewogICJ0aW1lc3RhbXAiIDogMTc4OTIyMzg0ODY3MSwKICAicHJvZmlsZUlkIiA6ICIzN2VhNTQ5MTE3MTU0NDgzYmY0N2VmNGM3MzMwMWIzYiIsCiAgInByb2ZpbGVOYW1lIiA6ICJSeXV6bG4iLAogICJzaWduYXR1cmVSZXF1aXJlZCIgOiB0cnVlLAogICJ0ZXh0dXJlcyIgOiB7CiAgICAiU0tJTiIgOiB7CiAgICAgICJ1cmwiIDogImh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvNzc5OTViNThmZjgxNzZiYjM0MGFkYTc3NzljMTg0MjU5Y2E3ZThlYzQ4ZTkwZDg2NTc1YWMyNjI0NTc5MWQ5MSIsCiAgICAgICJtZXRhZGF0YSIgOiB7CiAgICAgICAgIm1vZGVsIiA6ICJzbGltIgogICAgICB9CiAgICB9CiAgfQp9";
+pub const DEFAULT_SKIN_SIGNATURE: &str = "ogRAtu6uhzE6U4h/YxN5NXvGI83ctCh371s44ev+iHsbX4SiWwcaTL9V7THm6mrNsq6XSysj3I7TxPo82AfgpxuZC/F9uBI3jDnr0YeJEgfHfTed13LhE1MdrX6mdFifDIJNXyvQ9mYKidbhF7m0mM2dZQrv/N6x0W8nMnb7iwGzhdYErGEq5iTNr10Dqw9g+YwURI9TDe3EsDGqeyYb6tf1x/BvHB8P9Zlrd0hcOQ3Cf95tI2XW/3vwYD339QiDN6jyXxztTEHRx+gBdYseM9YsIKIwlgYhX9uHo+Iw6PbA+BautryeONkGyf1fuXu3ZUliZabsN0KwKCWsAnkPXhLSPhAmtJlGutmorw3sk160DKMdCKTP57T2acx45nRSiF2ahpibcbl2H2rBCidtCM7Tbk+cdc7RLgp6tlhV8QUTUBDWgA/KbEdfr9/Idc2qq0zIlexLL5o3KR8fkeuHjxUCH62tauGeZvYOyo/E+yngNO6Cf79xdp6SCScZXdOsLJ5G2YNbcBh9PHkHZmSsahEftNSiHyLAdclzfNu9uutFKDyxYj5omFyLxpPV/Bk++3i+t679wsjrF9AcgyJ2A2u2Zm3lvEhlucf8jc4t/1p6AB74nkC+E5LMbLFkg1EtFbd3QqbdH4zsJEgOR+jmRHRsbO1alN2IFVm4Qhu5DRA=";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Intent {
@@ -53,6 +56,21 @@ impl Intent {
 
 pub fn valid_text(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+}
+
+pub fn valid_skin(value: Option<&str>, signature: Option<&str>) -> bool {
+    match (value, signature) {
+        (None, None) => true,
+        (Some(v), sig) => {
+            !v.trim().is_empty()
+                && v.len() <= 8192
+                && !v.chars().any(char::is_control)
+                && sig.is_none_or(|s| {
+                    !s.trim().is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control)
+                })
+        }
+        (None, Some(_)) => false,
+    }
 }
 
 fn resource_id(value: &str) -> bool {
@@ -107,14 +125,38 @@ pub enum ServerMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ClientMessage {
-    AuthPlayer { version: u8, player: String },
-    Link { version: u8, code: String },
-    Auth { version: u8, token: String },
-    Ready { ready: bool },
-    SetName { name: String },
-    Transcript { text: String },
-    Resolve { request: u64, intent: Intent },
-    Failed { request: u64 },
+    AuthPlayer {
+        version: u8,
+        player: String,
+    },
+    Link {
+        version: u8,
+        code: String,
+    },
+    Auth {
+        version: u8,
+        token: String,
+    },
+    Ready {
+        ready: bool,
+    },
+    SetName {
+        name: String,
+    },
+    SetSkin {
+        value: Option<String>,
+        signature: Option<String>,
+    },
+    Transcript {
+        text: String,
+    },
+    Resolve {
+        request: u64,
+        intent: Intent,
+    },
+    Failed {
+        request: u64,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -228,6 +270,30 @@ mod tests {
         );
         assert!(!valid_text("Bad\nName", 32));
         assert!(!valid_text(&"x".repeat(33), 32));
+    }
+
+    #[test]
+    fn companion_skin_crosses_the_client_server_protocol() {
+        let mut bytes = Vec::new();
+        write_frame(
+            &mut bytes,
+            &ClientMessage::SetSkin {
+                value: Some("dGV4dHVyZXM=".into()),
+                signature: Some("c2ln".into()),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_frame::<_, ClientMessage>(&mut bytes.as_slice()).unwrap(),
+            ClientMessage::SetSkin {
+                value: Some(v),
+                signature: Some(s)
+            } if v == "dGV4dHVyZXM=" && s == "c2ln"
+        ));
+        assert!(valid_skin(None, None));
+        assert!(valid_skin(Some("abc"), Some("def")));
+        assert!(!valid_skin(None, Some("def")));
+        assert!(!valid_skin(Some(""), None));
     }
 
     #[test]

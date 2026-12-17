@@ -103,3 +103,13 @@ See [PlayerTwo commands](docs/player-bot.md) for the managed bridge. The standal
 Local headless Horizon tests used a disposable survival world. PlayerTwo mined dirt by hand, selected an iron pickaxe for stone, picked up cobblestone and three loose apples, and transferred individual items in both directions. Cancelling a log break left the block intact. Missing tools and full inventory stopped mining before removal.
 
 With the revised follow policy, a creative owner probe moved 37 blocks horizontally across a wall and 133 blocks up. PlayerTwo stayed on its side for six seconds. `/companion tp` brought it to the platform beneath the owner. A subsequent 260-block move triggered automatic recall. Console positioning simulated flight. Graphical flight and animation checks remain open.
+
+## Personal companions checkpoint
+
+The legacy owner retains PlayerTwo. Additional owners map to distinct offline player logins in companions. Each owner links their own desktop with /companion link and uses their local provider credentials. Both world copies accepted two owners and two bots simultaneously. The headless owners were later disconnected by flight checks.
+
+Remaining work
+
+- Integrate the concurrent desktop and server appearance edits with the tested per-owner server code. Ship a matching desktop build and verify signed skins, nicknames and resets visually.
+- Test two simultaneous app links with distinct providers, command isolation, inventory persistence, dismissal and reconnect on both worlds. Verify that one owner cannot control the other bot.
+- Review token persistence, revocation and local credential isolation before enabling persistent links.
