@@ -7,6 +7,7 @@ type Pos = [i32; 3];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CombatMode {
+    SelfDefense,
     Defend,
     Attack,
     Hunt,
@@ -256,6 +257,16 @@ impl Job {
         })
     }
 
+    pub fn combat_self_defense() -> Self {
+        Self::Combat(CombatJob {
+            mode: CombatMode::SelfDefense,
+            target_kind: None,
+            kills: 0,
+            age: 0,
+            cooldown: 0,
+        })
+    }
+
     pub fn combat_hunt(mob: String) -> Self {
         Self::Combat(CombatJob {
             mode: CombatMode::Hunt,
@@ -307,6 +318,7 @@ impl Job {
                 ChestMode::Take => "taking items from chest".into(),
             },
             Self::Combat(c) => match c.mode {
+                CombatMode::SelfDefense => "defending self".into(),
                 CombatMode::Defend => "defending you".into(),
                 CombatMode::Attack => "attacking hostiles".into(),
                 CombatMode::Hunt => "hunting food".into(),
@@ -2222,6 +2234,84 @@ fn is_food_animal(kind: &str) -> bool {
     )
 }
 
+fn attacker_target(
+    host: &dyn ServerHost,
+    victim: EntityRef,
+    origin: [f64; 3],
+    player_entities: &[EntityRef],
+    max_dist: f64,
+) -> Option<EntityRef> {
+    let attacker = host.living(victim)?.last_attacker(host)?;
+    if player_entities.contains(&attacker) {
+        return None;
+    }
+    if attacker
+        .kind(host)
+        .is_some_and(|k| k.id(host) == "minecraft:player")
+    {
+        return None;
+    }
+    if host.living(attacker)?.alive(host) != Some(true) {
+        return None;
+    }
+    let pos = attacker.position(host)?;
+    (squared_distance(origin, pos) <= max_dist * max_dist).then_some(attacker)
+}
+
+pub(crate) fn self_defense_threat(
+    host: &dyn ServerHost,
+    owner: PlayerRef,
+    bot: PlayerRef,
+    level: LevelRef,
+    following: bool,
+) -> bool {
+    let Some((feet, owner_pos)) = bot
+        .entity()
+        .position(host)
+        .zip(owner.entity().position(host))
+    else {
+        return false;
+    };
+    let player_entities: Vec<EntityRef> = host
+        .players()
+        .server_players()
+        .into_iter()
+        .map(|p| p.entity())
+        .collect();
+    if attacker_target(host, bot.entity(), feet, &player_entities, 10.0).is_some()
+        || attacker_target(host, owner.entity(), owner_pos, &player_entities, 10.0).is_some()
+    {
+        return true;
+    }
+    if !following && bot.is_creative(host) == Some(true) {
+        return false;
+    }
+    let radius = if following { 6.5 } else { 5.0 };
+    level
+        .entities_in(host, feet.map(|v| v - radius), feet.map(|v| v + radius))
+        .unwrap_or_default()
+        .into_iter()
+        .any(|e| {
+            !player_entities.contains(&e)
+                && e.kind(host).is_some_and(|k| hostile(&k.id(host)))
+                && host.living(e).and_then(|l| l.alive(host)) == Some(true)
+        })
+        || (following
+            && level
+                .entities_in(
+                    host,
+                    owner_pos.map(|v| v - radius),
+                    owner_pos.map(|v| v + radius),
+                )
+                .unwrap_or_default()
+                .into_iter()
+                .any(|e| {
+                    !player_entities.contains(&e)
+                        && e.kind(host).is_some_and(|k| hostile(&k.id(host)))
+                        && host.living(e).and_then(|l| l.alive(host)) == Some(true)
+                }))
+}
+
 impl CombatJob {
     fn tick(
         &mut self,
@@ -2234,26 +2324,45 @@ impl CombatJob {
         if self.age == 1 {
             equip_best_gear(host, bot);
         }
-        if self.mode != CombatMode::Defend && self.age > 300 {
+        if self.mode == CombatMode::SelfDefense && self.age > 200 {
+            return Step::Done(if self.kills > 0 {
+                format!("Fought off {} threat(s).", self.kills)
+            } else {
+                String::new()
+            });
+        }
+        if !matches!(self.mode, CombatMode::Defend | CombatMode::SelfDefense) && self.age > 300 {
             return Step::Done(format!("Combat finished ({} defeated).", self.kills));
         }
         self.cooldown = self.cooldown.saturating_sub(1);
-        let Some((feet, owner_pos)) = bot
+        let Some((feet, eye)) = bot
             .entity()
             .position(host)
-            .zip(owner.entity().position(host))
+            .zip(bot.entity().eye_position(host))
         else {
             return Step::Done("Missing position.".into());
         };
-        let search_center = if self.mode == CombatMode::Defend {
-            owner_pos
-        } else {
-            feet
+        let Some(owner_pos) = owner.entity().position(host) else {
+            return Step::Done("Missing owner position.".into());
         };
-        let radius = if self.mode == CombatMode::Defend {
-            14.0
-        } else {
-            20.0
+        if bot.is_creative(host) != Some(true)
+            && host
+                .living(bot.entity())
+                .and_then(|l| l.health(host))
+                .is_some_and(|hp| hp <= 10.0)
+            && self.cooldown > 0
+            && let Some(food_slot) = select_edible_slot(host, bot)
+        {
+            return Step::Control(format!("use_item {food_slot}"));
+        }
+        let search_center = match self.mode {
+            CombatMode::Defend => owner_pos,
+            CombatMode::SelfDefense | CombatMode::Attack | CombatMode::Hunt => feet,
+        };
+        let radius = match self.mode {
+            CombatMode::Defend => 14.0,
+            CombatMode::SelfDefense => 9.0,
+            CombatMode::Attack | CombatMode::Hunt => 20.0,
         };
         let player_entities: Vec<EntityRef> = host
             .players()
@@ -2261,7 +2370,10 @@ impl CombatJob {
             .into_iter()
             .map(|p| p.entity())
             .collect();
-        let mut targets: Vec<(EntityRef, [f64; 3], u32)> = level
+        let bot_attacker = attacker_target(host, bot.entity(), feet, &player_entities, 10.0);
+        let owner_attacker =
+            attacker_target(host, owner.entity(), owner_pos, &player_entities, 12.0);
+        let mut targets: Vec<(EntityRef, String, [f64; 3], u32)> = level
             .entities_in(
                 host,
                 search_center.map(|v| v - radius),
@@ -2282,12 +2394,14 @@ impl CombatJob {
                     return None;
                 }
                 let matches_mode = match self.mode {
-                    CombatMode::Defend => hostile(&kind),
+                    CombatMode::SelfDefense | CombatMode::Defend => {
+                        Some(e) == bot_attacker || Some(e) == owner_attacker || hostile(&kind)
+                    }
                     CombatMode::Attack => {
                         if let Some(ref wanted) = self.target_kind {
                             kind == *wanted
                         } else {
-                            hostile(&kind)
+                            Some(e) == bot_attacker || hostile(&kind)
                         }
                     }
                     CombatMode::Hunt => {
@@ -2302,12 +2416,22 @@ impl CombatJob {
                     return None;
                 }
                 let pos = e.position(host)?;
-                Some((e, pos, (squared_distance(feet, pos) * 100.0) as u32))
+                let priority = if Some(e) == bot_attacker {
+                    0
+                } else {
+                    (squared_distance(feet, pos) * 100.0) as u32 + 1
+                };
+                Some((e, kind, pos, priority))
             })
             .collect();
-        targets.sort_by_key(|(_, _, d)| *d);
-        let Some((target, tpos, _)) = targets.into_iter().next() else {
+        targets.sort_by_key(|(_, _, _, p)| *p);
+        let Some((target, kind, tpos, _)) = targets.into_iter().next() else {
             return match self.mode {
+                CombatMode::SelfDefense => Step::Done(if self.kills > 0 {
+                    format!("Fought off {} threat(s).", self.kills)
+                } else {
+                    String::new()
+                }),
                 CombatMode::Defend => Step::Control(format!(
                     "true {} {} {}",
                     owner_pos[0], owner_pos[1], owner_pos[2]
@@ -2324,12 +2448,30 @@ impl CombatJob {
                 }),
             };
         };
-        let dist_sq = squared_distance(feet, tpos);
-        if dist_sq > 3.1 * 3.1 {
+        let aim = [tpos[0], tpos[1] + 0.9, tpos[2]];
+        let eye_dist_sq = squared_distance(eye, aim);
+        let creeper = kind == "minecraft:creeper";
+        if eye_dist_sq > 2.85 * 2.85 {
             return Step::Control(format!("true {} {} {}", tpos[0], tpos[1], tpos[2]));
+        }
+        let min_space = if creeper && self.cooldown > 0 {
+            2.7
+        } else {
+            1.4
+        };
+        if eye_dist_sq < min_space * min_space {
+            let dx = feet[0] - tpos[0];
+            let dz = feet[2] - tpos[2];
+            let horiz = dx.hypot(dz).max(0.01);
+            let bx = feet[0] + (dx / horiz) * 2.4;
+            let bz = feet[2] + (dz / horiz) * 2.4;
+            return Step::Control(format!("true {bx} {} {bz}", feet[1]));
         }
         if self.cooldown == 0 && bot.attack_strength_scale(host, 0.5).unwrap_or(1.0) >= 0.85 {
             self.cooldown = 6;
+            if self.age.is_multiple_of(8) {
+                equip_best_gear(host, bot);
+            }
             if let Some(living) = host.living(bot.entity()) {
                 living.swing(host, Hand::Main, true);
             }
@@ -2344,12 +2486,12 @@ impl CombatJob {
             return Step::Control(format!(
                 "attack {} {} {} {}",
                 target.id(),
-                tpos[0],
-                tpos[1] + 0.9,
-                tpos[2]
+                aim[0],
+                aim[1],
+                aim[2]
             ));
         }
-        Step::Control(format!("pickup true {} {} {}", tpos[0], tpos[1], tpos[2]))
+        Step::Control(format!("look {} {} {}", aim[0], aim[1], aim[2]))
     }
 }
 

@@ -401,7 +401,9 @@ fn tick_slot(host: &mut dyn ServerHost, level: LevelRef, identity: &Slot) -> Opt
                 bot.control(bot.walking);
                 bot.update(target);
                 drop(slot);
-                outcome(host, player, message);
+                if !message.is_empty() {
+                    outcome(host, player, message);
+                }
             }
         }
     } else {
@@ -417,6 +419,11 @@ fn tick_slot(host: &mut dyn ServerHost, level: LevelRef, identity: &Slot) -> Opt
             {
                 let _ = bot.controls.try_send(format!("use_item {food_slot}"));
                 bot.next_update = Instant::now() + Duration::from_millis(150);
+                return Some(player);
+            }
+            if crate::skills::self_defense_threat(host, player, entity, level, bot.walking) {
+                bot.job = Some(Job::combat_self_defense());
+                bot.next_update = Instant::now();
                 return Some(player);
             }
         }
