@@ -1,0 +1,10 @@
+[package]
+name = "player2-bot"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+horizon-protocol = { git = "https://github.com/horizon-rust/horizon", rev = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19" }
+horizon-world = { git = "https://github.com/horizon-rust/horizon", rev = "7ec3f5b46c2cd06bff377e8080bffef3e7edff19" }

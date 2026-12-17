@@ -3,3 +3,4 @@
 /mod/target/
 /mod/.horizon/
 .env
+/crates/bot/target/

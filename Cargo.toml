@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/protocol", "crates/desktop"]
-exclude = ["mod"]
+exclude = ["mod", "crates/bot"]
 resolver = "3"
 
 [workspace.package]
