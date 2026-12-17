@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   native-mod:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - run: rustup toolchain install 1.99.1 --profile minimal
@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [blacksmith-4vcpu-windows-2025, blacksmith-4vcpu-ubuntu-2404]
+        os: [windows-2025, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -74,7 +74,7 @@ jobs:
   draft-release:
     if: github.ref_type == 'tag'
     needs: [desktop, native-mod]
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
