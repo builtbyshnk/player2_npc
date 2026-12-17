@@ -19,14 +19,24 @@ Stay within eight blocks for inventory access. Put tools in PlayerTwo's hotbar. 
 | --- | --- |
 | `/companion inventory` | Open PlayerTwo's 36 slots. |
 | `/companion say inventory` | Read a summary in chat. |
+| `/companion say status` | Report health, food, active mode, game mode, and coordinates. |
 | `/companion say deposit iron_pickaxe 1` | Hand PlayerTwo one pickaxe. |
-| `/companion say mine stone 2` | Break up to two stone blocks and pick up cobblestone. |
+| `/companion say mine stone 4` | Break up to 16 matching blocks with vein/tree continuity and collect drops. |
+| `/companion say build house` | Build a multi-material house (foundation, log corners, walls, glass windows, door, roof, torch). |
+| `/companion say craft wooden_pickaxe 1` | Craft items with two-pass intermediate expansion and automatic crafting table placement. |
+| `/companion say smelt raw_iron 4` | Smelt ores or food in a nearby furnace/smoker/blast furnace. |
+| `/companion say view chest` | Inspect contents of a nearby chest or barrel. |
 | `/companion say collect drops` | Walk to nearby loose items. |
 | `/companion say give dirt 1` | Take one dirt from PlayerTwo. |
 | `/companion say give all` | Return items that fit in your inventory. |
+| `/companion say equip` | Auto-equip best armor and weapons from inventory. |
+| `/companion say defend` | Actively guard the owner from nearby hostile mobs. |
+| `/companion say modes` | Show active autonomous `BotModes`. |
+| `/companion say remember <note>` | Save a persistent memory note in `player2-memory.json`. |
+| `/companion say save place <name>` | Bookmark current coordinates for later navigation (`goto place <name>`). |
 | `/companion stop` | Cancel the job and wait. |
 
-Mining accepts 1–16 blocks per request. It searches within six blocks horizontally, from foot level through two blocks above. Supported blocks include dirt, grass blocks, sand, gravel, stone, cobblestone, coal ore, iron ore and common logs. The report tracks expected drops by inventory change. Alternate drops such as flint or Silk Touch stone may be missed. Stay within 16 blocks during a job. Combat and building remain future work.
+Mining accepts 1–16 blocks via chat shortcuts (up to 32 via AI intent), prioritizes connected blocks in the same vein or tree trunk, and matches wood/ore/deepslate families. Building syncs with the owner's game mode (`Creative` equips blocks on demand; `Survival` uses inventory items and skips optional details if unavailable). Autonomous `BotModes` (`self_defense`, `self_preservation`, `cowardice`, `hunting`, `item_collecting`, `torch_placing`, `elbow_room`, `idle_staring`, `unstuck`) run in the background with cooldowns and hazard escape reflexes. Stay within job range (`8` blocks for inventory transfers, `24–48` blocks for movement/building/combat).
 
 ## Installation
 

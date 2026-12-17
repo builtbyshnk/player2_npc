@@ -1,6 +1,6 @@
 id = "player2_npc"
 name = "Player 2 NPC"
-version = "0.3.4"
+version = "0.5.0"
 description = "A personal AI companion for dedicated Horizon servers"
 authors = ["builtbyshnk"]
 license = "GPL-3.0-only"
