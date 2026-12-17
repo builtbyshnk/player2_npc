@@ -1459,6 +1459,8 @@ fn apply(
         | Intent::Mine { .. }
         | Intent::Place { .. }
         | Intent::Build { .. }
+        | Intent::Activate { .. }
+        | Intent::Explore { .. }
         | Intent::Craft { .. }
         | Intent::Smelt { .. }
         | Intent::Eat {}
@@ -1696,8 +1698,15 @@ pub(crate) fn network_input(host: &mut dyn ServerHost, player: PlayerRef) {
             Some(Ok(Intent::Place { block, count })) => {
                 player_bot::request(owner, crate::skills::Job::place(&block, count))
             }
-            Some(Ok(Intent::Build { structure })) => {
-                player_bot::request(owner, crate::skills::Job::build(&structure))
+            Some(Ok(Intent::Build {
+                structure,
+                material,
+            })) => player_bot::request(owner, crate::skills::Job::build(&structure, &material)),
+            Some(Ok(Intent::Activate { block })) => {
+                player_bot::request(owner, crate::skills::Job::activate(&block))
+            }
+            Some(Ok(Intent::Explore { distance })) => {
+                player_bot::request(owner, crate::skills::Job::explore(distance))
             }
             Some(Ok(Intent::Craft { item, count })) => {
                 player_bot::request(owner, crate::skills::Job::craft(&item, count))

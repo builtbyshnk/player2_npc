@@ -50,6 +50,14 @@ pub enum Intent {
     },
     Build {
         structure: String,
+        #[serde(default)]
+        material: String,
+    },
+    Activate {
+        block: String,
+    },
+    Explore {
+        distance: u16,
     },
     Craft {
         item: String,
@@ -94,17 +102,27 @@ impl Intent {
             Self::Mine { block, count } | Self::Place { block, count } => {
                 resource_id(block) && (1..=32).contains(count)
             }
-            Self::Build { structure } => matches!(
-                structure.as_str(),
-                "shelter"
-                    | "hut"
-                    | "pillar"
-                    | "bridge"
-                    | "wall"
-                    | "platform"
-                    | "staircase"
-                    | "torch"
-            ),
+            Self::Build {
+                structure,
+                material,
+            } => {
+                matches!(
+                    structure.as_str(),
+                    "shelter"
+                        | "hut"
+                        | "house"
+                        | "tower"
+                        | "farm"
+                        | "pillar"
+                        | "bridge"
+                        | "wall"
+                        | "platform"
+                        | "staircase"
+                        | "torch"
+                ) && (material.is_empty() || resource_id(material))
+            }
+            Self::Activate { block } => block.is_empty() || resource_id(block),
+            Self::Explore { distance } => (4..=32).contains(distance),
             Self::Craft { item, count } | Self::Smelt { item, count } => {
                 resource_id(item) && (1..=64).contains(count)
             }
@@ -509,16 +527,25 @@ mod tests {
         );
         assert!(
             Intent::Build {
-                structure: "shelter".into()
+                structure: "house".into(),
+                material: "minecraft:oak_planks".into(),
             }
             .validate()
         );
         assert!(
             !Intent::Build {
-                structure: "death_star".into()
+                structure: "death_star".into(),
+                material: String::new(),
             }
             .validate()
         );
+        assert!(
+            Intent::Activate {
+                block: "minecraft:oak_door".into()
+            }
+            .validate()
+        );
+        assert!(Intent::Explore { distance: 12 }.validate());
         assert!(
             Intent::Craft {
                 item: "minecraft:crafting_table".into(),

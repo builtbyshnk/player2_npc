@@ -215,6 +215,13 @@ pub fn run(
                         }
                         PipeMsg::Action(act) => {
                             last_control = Instant::now();
+                            if !matches!(
+                                act,
+                                crate::actions::ActionCmd::AttackEntity { .. }
+                                    | crate::actions::ActionCmd::SelectSlot { .. }
+                            ) {
+                                walking = false;
+                            }
                             pending_actions.push(act);
                         }
                     }

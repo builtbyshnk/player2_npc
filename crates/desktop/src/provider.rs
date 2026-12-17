@@ -29,7 +29,9 @@ The permitted action objects are: \
 {\"action\":\"deposit\",\"item\":\"minecraft:iron_pickaxe\",\"count\":1}, \
 {\"action\":\"mine\",\"block\":\"minecraft:oak_log\",\"count\":4}, \
 {\"action\":\"place\",\"block\":\"minecraft:torch\",\"count\":1}, \
-{\"action\":\"build\",\"structure\":\"shelter\"}, \
+{\"action\":\"build\",\"structure\":\"house\",\"material\":\"minecraft:oak_planks\"}, \
+{\"action\":\"activate\",\"block\":\"minecraft:lever\"}, \
+{\"action\":\"explore\",\"distance\":12}, \
 {\"action\":\"craft\",\"item\":\"minecraft:wooden_pickaxe\",\"count\":1}, \
 {\"action\":\"smelt\",\"item\":\"minecraft:raw_iron\",\"count\":4}, \
 {\"action\":\"chest\",\"mode\":\"store\",\"item\":\"minecraft:cobblestone\",\"count\":32}, \
@@ -38,7 +40,8 @@ The permitted action objects are: \
 {\"action\":\"go_to\",\"x\":10,\"y\":64,\"z\":-20}, \
 {\"action\":\"set_weather\",\"weather\":\"clear\"}, and {\"action\":\"set_time\",\"time\":\"day\"}. \
 Use mine for mining/chopping/gathering blocks (e.g. \"chop 5 wood\" -> mine minecraft:oak_log count 5; \"mine some coal\" -> mine minecraft:coal_ore count 4). \
-Use place to place blocks, build for structures (\"shelter\", \"hut\", \"pillar\", \"bridge\", \"wall\", \"platform\", \"staircase\", \"torch\"). \
+Use place to place blocks, build for structures (\"house\", \"hut\", \"shelter\", \"tower\", \"farm\", \"pillar\", \"bridge\", \"wall\", \"platform\", \"staircase\", \"torch\") with optional block material (empty string for default oak/cobble). \
+Use activate to toggle/open nearby doors, levers, buttons, trapdoors, bells, or crafting tables (empty string for nearest interactive block). Use explore (distance 4-32) to scout or move away. \
 Use craft for crafting items/tools/planks/sticks/tables/furnaces/chests, smelt for smelting ores/food in a furnace, chest (\"store\" or \"take\", empty item for all) for chest storage. \
 Use transfer to give items from companion to owner, deposit to take items from owner to companion, collect_drops to pick up loose items, eat when hungry/hurt, equip (empty item for best weapon/armor) to gear up, sleep to rest in a bed, status to report health/food/position/task. \
 Use defend to guard the owner from hostiles, attack for hostiles (empty mob when unspecified), hunt only when explicitly asked to hunt passive animals for food/drops. \
@@ -517,15 +520,17 @@ fn ollama_intent_schema() -> Value {
                 "enum": [
                     "chat", "follow", "stay", "stop", "inventory", "give_all", "collect_drops",
                     "defend", "attack", "hunt", "transfer", "deposit", "mine", "place", "build",
-                    "craft", "smelt", "eat", "equip", "go_to", "sleep", "chest", "status",
-                    "set_weather", "set_time"
+                    "activate", "explore", "craft", "smelt", "eat", "equip", "go_to", "sleep",
+                    "chest", "status", "set_weather", "set_time"
                 ]
             },
             "text": {"type": "string"},
             "mob": {"type": "string"},
             "item": {"type": "string"},
             "block": {"type": "string"},
-            "structure": {"type": "string", "enum": ["shelter", "hut", "pillar", "bridge", "wall", "platform", "staircase", "torch"]},
+            "structure": {"type": "string", "enum": ["shelter", "hut", "house", "tower", "farm", "pillar", "bridge", "wall", "platform", "staircase", "torch"]},
+            "material": {"type": "string"},
+            "distance": {"type": "integer"},
             "mode": {"type": "string", "enum": ["store", "take"]},
             "count": {"type": "integer"},
             "x": {"type": "integer"},
@@ -568,8 +573,10 @@ fn intent_schema() -> Value {
         ),
         (
             "build",
-            json!({"structure": {"type": "string", "enum": ["shelter", "hut", "pillar", "bridge", "wall", "platform", "staircase", "torch"]}}),
+            json!({"structure": {"type": "string", "enum": ["shelter", "hut", "house", "tower", "farm", "pillar", "bridge", "wall", "platform", "staircase", "torch"]}, "material": {"type": "string"}}),
         ),
+        ("activate", json!({"block": {"type": "string"}})),
+        ("explore", json!({"distance": {"type": "integer"}})),
         (
             "craft",
             json!({"item": {"type": "string"}, "count": {"type": "integer"}}),
@@ -744,12 +751,13 @@ mod tests {
             })
         );
 
-        let build = json!({"action": "build", "structure": "shelter"}).to_string();
+        let build = json!({"action": "build", "structure": "house"}).to_string();
         let build_reply = json!({"message": {"content": build}});
         assert_eq!(
             decode_intent(&build_reply, "/message/content", false),
             Ok(Intent::Build {
-                structure: "shelter".into()
+                structure: "house".into(),
+                material: String::new(),
             })
         );
 

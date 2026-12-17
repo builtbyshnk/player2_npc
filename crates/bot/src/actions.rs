@@ -28,6 +28,9 @@ pub enum ActionCmd {
     SelectSlot {
         slot: i16,
     },
+    LookAt {
+        target: [f64; 3],
+    },
 }
 
 impl ActionCmd {
@@ -92,6 +95,18 @@ impl ActionCmd {
                 (words.next().is_none() && (0..9).contains(&slot))
                     .then_some(Self::SelectSlot { slot })
             }
+            "look" => {
+                let x: f64 = words.next()?.parse().ok()?;
+                let y: f64 = words.next()?.parse().ok()?;
+                let z: f64 = words.next()?.parse().ok()?;
+                (words.next().is_none()
+                    && x.is_finite()
+                    && y.is_finite()
+                    && z.is_finite()
+                    && x.abs() <= 30_000_000.
+                    && z.abs() <= 30_000_000.)
+                    .then_some(Self::LookAt { target: [x, y, z] })
+            }
             _ => None,
         }
     }
@@ -126,12 +141,13 @@ impl Performer {
             }
             ActionCmd::Place { slot, pos, face } => {
                 out.push(Serverbound::SetCarriedItem(SetCarriedItem { slot }));
+                let cursor = face_cursor(face);
                 aim_at(
                     p,
                     [
-                        f64::from(pos[0]) + 0.5,
-                        f64::from(pos[1]) + 0.5,
-                        f64::from(pos[2]) + 0.5,
+                        f64::from(pos[0]) + f64::from(cursor[0]),
+                        f64::from(pos[1]) + f64::from(cursor[1]),
+                        f64::from(pos[2]) + f64::from(cursor[2]),
                     ],
                 );
                 out.push(Serverbound::MovePlayerRot(MovePlayerRot {
@@ -144,7 +160,7 @@ impl Performer {
                     hand: 0,
                     pos,
                     face,
-                    cursor: [0.5, 0.5, 0.5],
+                    cursor,
                     inside: false,
                     world_border: false,
                     sequence,
@@ -155,12 +171,13 @@ impl Performer {
                 if let Some(slot) = slot {
                     out.push(Serverbound::SetCarriedItem(SetCarriedItem { slot }));
                 }
+                let cursor = face_cursor(face);
                 aim_at(
                     p,
                     [
-                        f64::from(pos[0]) + 0.5,
-                        f64::from(pos[1]) + 0.5,
-                        f64::from(pos[2]) + 0.5,
+                        f64::from(pos[0]) + f64::from(cursor[0]),
+                        f64::from(pos[1]) + f64::from(cursor[1]),
+                        f64::from(pos[2]) + f64::from(cursor[2]),
                     ],
                 );
                 out.push(Serverbound::MovePlayerRot(MovePlayerRot {
@@ -173,7 +190,7 @@ impl Performer {
                     hand: 0,
                     pos,
                     face,
-                    cursor: [0.5, 0.5, 0.5],
+                    cursor,
                     inside: false,
                     world_border: false,
                     sequence,
@@ -190,8 +207,28 @@ impl Performer {
                 out.push(Serverbound::Attack(Attack { id }));
                 out.push(Serverbound::Punch(Empty));
             }
+            ActionCmd::LookAt { target } => {
+                aim_at(p, target);
+                out.push(Serverbound::MovePlayerRot(MovePlayerRot {
+                    yaw: p.yaw,
+                    pitch: p.pitch,
+                    flags: 1,
+                }));
+            }
         }
         out
+    }
+}
+
+fn face_cursor(face: i32) -> [f32; 3] {
+    match face {
+        0 => [0.5, 0.0, 0.5],
+        1 => [0.5, 1.0, 0.5],
+        2 => [0.5, 0.5, 0.0],
+        3 => [0.5, 0.5, 1.0],
+        4 => [0.0, 0.5, 0.5],
+        5 => [1.0, 0.5, 0.5],
+        _ => [0.5, 0.5, 0.5],
     }
 }
 
@@ -228,10 +265,18 @@ mod tests {
                 Serverbound::UseItemOn(UseItemOn {
                     pos: [1, 63, 0],
                     face: 1,
+                    cursor,
                     ..
                 }),
                 Serverbound::Punch(_)
-            ]
+            ] if *cursor == [0.5, 1.0, 0.5]
+        ));
+
+        let look = ActionCmd::parse("look 3.5 65.0 -1.5").unwrap();
+        let look_packets = perf.execute(&mut pose, look);
+        assert!(matches!(
+            look_packets.as_slice(),
+            [Serverbound::MovePlayerRot(_)]
         ));
 
         let attack = ActionCmd::parse("attack 42 2.5 64.0 0.5").unwrap();

@@ -374,6 +374,9 @@ fn tick_slot(host: &mut dyn ServerHost, level: LevelRef, identity: &Slot) -> Opt
         }
         entity.entity().set_velocity(host, [0.; 3]);
         entity.entity().reset_fall_distance(host);
+        if let Some(gm) = player.game_mode(host) {
+            let _ = entity.set_game_mode(host, gm);
+        }
         bot.placed = true;
         bot.control(bot.walking);
         bot.update(target);
@@ -382,6 +385,11 @@ fn tick_slot(host: &mut dyn ServerHost, level: LevelRef, identity: &Slot) -> Opt
         outcome(host, player, "PlayerTwo is here.".into());
     } else if let Some(job) = bot.job.as_mut() {
         let entity = host.player(identity.id)?;
+        if let Some(owner_gm) = player.game_mode(host)
+            && entity.game_mode(host) != Some(owner_gm)
+        {
+            let _ = entity.set_game_mode(host, owner_gm);
+        }
         match job.tick(host, player, entity, level) {
             Step::Control(line) => {
                 let _ = bot.controls.try_send(line);
@@ -397,6 +405,21 @@ fn tick_slot(host: &mut dyn ServerHost, level: LevelRef, identity: &Slot) -> Opt
             }
         }
     } else {
+        if let Some(entity) = host.player(identity.id) {
+            if let Some(owner_gm) = player.game_mode(host)
+                && entity.game_mode(host) != Some(owner_gm)
+            {
+                let _ = entity.set_game_mode(host, owner_gm);
+            }
+            if entity.is_creative(host) != Some(true)
+                && entity.food(host).is_some_and(|f| f.level <= 12)
+                && let Some(food_slot) = crate::skills::select_edible_slot(host, entity)
+            {
+                let _ = bot.controls.try_send(format!("use_item {food_slot}"));
+                bot.next_update = Instant::now() + Duration::from_millis(150);
+                return Some(player);
+            }
+        }
         if bot.walking
             && let Some(body) = host.player(identity.id).map(|p| p.entity())
             && let Some(at) = body.position(host)
