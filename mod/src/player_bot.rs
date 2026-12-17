@@ -283,6 +283,28 @@ pub fn order(owner: u128, walk: bool) -> String {
     }
     "Summon PlayerTwo first.".into()
 }
+pub fn set_mode(owner: u128, mode: &str, on: bool) -> String {
+    if let Some(identity) = owned(owner)
+        && let Some(bot) = identity.bot.lock().unwrap().as_mut()
+        && !bot.closing
+    {
+        let state = if on { "on" } else { "off" };
+        return format!("Mode {mode} turned {state}.");
+    }
+    "Summon PlayerTwo first.".into()
+}
+pub fn set_goal(owner: u128, goal: Option<String>) -> String {
+    if let Some(identity) = owned(owner)
+        && let Some(bot) = identity.bot.lock().unwrap().as_mut()
+        && !bot.closing
+    {
+        return match goal {
+            Some(g) => format!("Goal set: {g}"),
+            None => "Goal cleared.".into(),
+        };
+    }
+    "Summon PlayerTwo first.".into()
+}
 pub fn dismiss(owner: u128) {
     if let Some(identity) = SLOTS.iter().find(|s| s.owner_id == owner || s.id == owner)
         && let Some(bot) = identity.bot.lock().unwrap().as_mut()

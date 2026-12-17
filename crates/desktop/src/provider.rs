@@ -521,7 +521,8 @@ fn ollama_intent_schema() -> Value {
                     "chat", "follow", "stay", "stop", "inventory", "give_all", "collect_drops",
                     "defend", "attack", "hunt", "transfer", "deposit", "mine", "place", "build",
                     "activate", "explore", "craft", "smelt", "eat", "equip", "go_to", "sleep",
-                    "chest", "status", "set_weather", "set_time"
+                    "chest", "status", "set_weather", "set_time", "move_away", "discard",
+                    "dig_down", "go_to_surface", "view_chest", "set_mode", "goal", "end_goal"
                 ]
             },
             "text": {"type": "string"},
@@ -531,7 +532,10 @@ fn ollama_intent_schema() -> Value {
             "structure": {"type": "string", "enum": ["shelter", "hut", "house", "tower", "farm", "pillar", "bridge", "wall", "platform", "staircase", "torch"]},
             "material": {"type": "string"},
             "distance": {"type": "integer"},
-            "mode": {"type": "string", "enum": ["store", "take"]},
+            "mode": {"type": "string"},
+            "depth": {"type": "integer"},
+            "on": {"type": "boolean"},
+            "goal": {"type": "string"},
             "count": {"type": "integer"},
             "x": {"type": "integer"},
             "y": {"type": "integer"},
@@ -605,6 +609,20 @@ fn intent_schema() -> Value {
             "set_time",
             json!({"time": {"type": "string", "enum": ["day", "noon", "sunset", "night", "midnight"]}}),
         ),
+        ("move_away", json!({"distance": {"type": "integer"}})),
+        (
+            "discard",
+            json!({"item": {"type": "string"}, "count": {"type": "integer"}}),
+        ),
+        ("dig_down", json!({"depth": {"type": "integer"}})),
+        ("go_to_surface", json!({})),
+        ("view_chest", json!({})),
+        (
+            "set_mode",
+            json!({"mode": {"type": "string", "enum": ["self_defense", "cowardice", "hunting", "item_collecting", "torch_placing", "idle_staring"]}, "on": {"type": "boolean"}}),
+        ),
+        ("goal", json!({"goal": {"type": "string"}})),
+        ("end_goal", json!({})),
     ];
     let variants: Vec<_> = variants
         .into_iter()

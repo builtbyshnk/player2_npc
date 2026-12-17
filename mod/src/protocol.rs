@@ -89,6 +89,26 @@ pub enum Intent {
     SetTime {
         time: String,
     },
+    MoveAway {
+        distance: u16,
+    },
+    Discard {
+        item: String,
+        count: u16,
+    },
+    DigDown {
+        depth: u16,
+    },
+    GoToSurface {},
+    ViewChest {},
+    SetMode {
+        mode: String,
+        on: bool,
+    },
+    Goal {
+        goal: String,
+    },
+    EndGoal {},
 }
 
 impl Intent {
@@ -146,6 +166,19 @@ impl Intent {
                     "day" | "noon" | "sunset" | "night" | "midnight"
                 )
             }
+            Self::MoveAway { distance } => (1..=32).contains(distance),
+            Self::Discard { item, count } => resource_id(item) && (1..=MAX_COUNT).contains(count),
+            Self::DigDown { depth } => (1..=16).contains(depth),
+            Self::SetMode { mode, .. } => matches!(
+                mode.as_str(),
+                "self_defense"
+                    | "cowardice"
+                    | "hunting"
+                    | "item_collecting"
+                    | "torch_placing"
+                    | "idle_staring"
+            ),
+            Self::Goal { goal } => valid_text(goal, 160),
             Self::Follow {}
             | Self::Stay {}
             | Self::Stop {}
@@ -155,7 +188,10 @@ impl Intent {
             | Self::Defend {}
             | Self::Eat {}
             | Self::Sleep {}
-            | Self::Status {} => true,
+            | Self::Status {}
+            | Self::GoToSurface {}
+            | Self::ViewChest {}
+            | Self::EndGoal {} => true,
         }
     }
 }

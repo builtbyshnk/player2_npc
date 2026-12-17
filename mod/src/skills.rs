@@ -66,6 +66,24 @@ pub enum Job {
     Sleep {
         age: u16,
     },
+    MoveAway {
+        distance: u16,
+        target: Option<Pos>,
+        age: u16,
+    },
+    Discard {
+        item: String,
+        count: u16,
+    },
+    DigDown {
+        depth: u16,
+        start_y: Option<i32>,
+        age: u16,
+    },
+    GoToSurface {
+        age: u16,
+    },
+    ViewChest,
 }
 
 pub enum Step {
@@ -299,6 +317,37 @@ impl Job {
         Self::Sleep { age: 0 }
     }
 
+    pub fn move_away(distance: u16) -> Self {
+        Self::MoveAway {
+            distance: distance.clamp(1, 32),
+            target: None,
+            age: 0,
+        }
+    }
+
+    pub fn discard(item: &str, count: u16) -> Self {
+        Self::Discard {
+            item: item.to_string(),
+            count: count.clamp(1, 64),
+        }
+    }
+
+    pub fn dig_down(depth: u16) -> Self {
+        Self::DigDown {
+            depth: depth.clamp(1, 16),
+            start_y: None,
+            age: 0,
+        }
+    }
+
+    pub fn go_to_surface() -> Self {
+        Self::GoToSurface { age: 0 }
+    }
+
+    pub fn view_chest() -> Self {
+        Self::ViewChest
+    }
+
     pub fn label(&self) -> String {
         match self {
             Self::Menu => "showing inventory".into(),
@@ -327,6 +376,11 @@ impl Job {
             Self::Equip { .. } => "equipping gear".into(),
             Self::GoTo { pos, .. } => format!("going to {} {} {}", pos[0], pos[1], pos[2]),
             Self::Sleep { .. } => "finding a bed".into(),
+            Self::MoveAway { .. } => "moving away".into(),
+            Self::Discard { item, .. } => format!("discarding {}", clean_name(item)),
+            Self::DigDown { .. } => "digging down".into(),
+            Self::GoToSurface { .. } => "heading to surface".into(),
+            Self::ViewChest => "checking chest".into(),
         }
     }
 
@@ -503,6 +557,19 @@ impl Job {
             Self::Equip { item } => Ok(run_equip(host, bot, item.as_deref())),
             Self::GoTo { pos, age } => return tick_goto(host, owner, bot, *pos, age),
             Self::Sleep { age } => return tick_sleep(host, level, bot, age),
+            Self::MoveAway {
+                distance,
+                target,
+                age,
+            } => return tick_move_away(host, level, owner, bot, *distance, target, age),
+            Self::Discard { item, count } => Ok(run_discard(host, bot, item, *count)),
+            Self::DigDown {
+                depth,
+                start_y,
+                age,
+            } => return tick_dig_down(host, level, bot, *depth, start_y, age),
+            Self::GoToSurface { age } => return tick_go_to_surface(host, level, bot, age),
+            Self::ViewChest => Ok(run_view_chest(host, level, bot)),
             Self::Menu => open(host, owner, bot),
             Self::List => Ok(summary(host, bot)),
             Self::Status => Ok(status_report(host, owner, bot)),
@@ -2493,6 +2560,165 @@ impl CombatJob {
         }
         Step::Control(format!("look {} {} {}", aim[0], aim[1], aim[2]))
     }
+}
+
+fn tick_move_away(
+    host: &dyn ServerHost,
+    level: LevelRef,
+    owner: PlayerRef,
+    bot: PlayerRef,
+    distance: u16,
+    target: &mut Option<Pos>,
+    age: &mut u16,
+) -> Step {
+    *age += 1;
+    if *age > 120 {
+        return Step::Done("Moved away as far as I could.".into());
+    }
+    let Some(bot_pos) = bot.entity().position(host) else {
+        return Step::Done("Unable to locate myself.".into());
+    };
+    let goal = *target.get_or_insert_with(|| {
+        let owner_pos = owner.entity().position(host).unwrap_or(bot_pos);
+        let dx = bot_pos[0] - owner_pos[0];
+        let dz = bot_pos[2] - owner_pos[2];
+        let len = dx.hypot(dz);
+        let (ux, uz) = if len > 0.1 {
+            (dx / len, dz / len)
+        } else {
+            (1.0, 0.0)
+        };
+        let gx = (bot_pos[0] + ux * distance as f64).round() as i32;
+        let gz = (bot_pos[2] + uz * distance as f64).round() as i32;
+        let gy = bot_pos[1].round() as i32;
+        [gx, gy, gz]
+    });
+    let dist = (bot_pos[0] - goal[0] as f64).hypot(bot_pos[2] - goal[2] as f64);
+    if dist < 2.0 {
+        return Step::Done(format!("Moved {} blocks away.", distance));
+    }
+    let _ = level;
+    Step::Control(format!("walk_to {} {} {}", goal[0], goal[1], goal[2]))
+}
+
+fn run_discard(host: &dyn ServerHost, bot: PlayerRef, item: &str, count: u16) -> String {
+    let want = item.trim();
+    let mut dropped = 0u16;
+    for slot in 0..36 {
+        if dropped >= count {
+            break;
+        }
+        let Some(stack) = bot.inventory_slot(host, slot) else {
+            continue;
+        };
+        if stack.count == 0 {
+            continue;
+        }
+        let id = stack.id.as_str();
+        if id == want || id.ends_with(&format!(":{want}")) || clean_name(id) == want {
+            let take = (count - dropped).min(stack.count as u16);
+            if bot.drop_slot(host, slot, take as i32) {
+                dropped += take;
+            }
+        }
+    }
+    if dropped == 0 {
+        format!("I don't have any {} to discard.", clean_name(want))
+    } else {
+        format!("Discarded {} {}.", dropped, clean_name(want))
+    }
+}
+
+fn tick_dig_down(
+    host: &dyn ServerHost,
+    level: LevelRef,
+    bot: PlayerRef,
+    depth: u16,
+    start_y: &mut Option<i32>,
+    age: &mut u16,
+) -> Step {
+    *age += 1;
+    if *age > 200 {
+        return Step::Done("Stopped digging down.".into());
+    }
+    let Some(pos) = bot.entity().position(host) else {
+        return Step::Done("Unable to locate myself.".into());
+    };
+    let y = pos[1].floor() as i32;
+    let origin_y = *start_y.get_or_insert(y);
+    if origin_y - y >= depth as i32 || y <= -60 {
+        return Step::Done(format!("Dug down {} blocks.", (origin_y - y).max(0)));
+    }
+    let bx = pos[0].floor() as i32;
+    let bz = pos[2].floor() as i32;
+    let below = [bx, y - 1, bz];
+    if let Some(block) = level.block_id(host, below)
+        && block != "minecraft:air"
+        && block != "minecraft:bedrock"
+        && block != "minecraft:lava"
+    {
+        let _ = level.destroy_block(host, below, true);
+    }
+    Step::Control(format!("walk_to {} {} {}", bx, y - 1, bz))
+}
+
+fn tick_go_to_surface(
+    host: &dyn ServerHost,
+    level: LevelRef,
+    bot: PlayerRef,
+    age: &mut u16,
+) -> Step {
+    *age += 1;
+    if *age > 240 {
+        return Step::Done("Stopped heading to the surface.".into());
+    }
+    let Some(pos) = bot.entity().position(host) else {
+        return Step::Done("Unable to locate myself.".into());
+    };
+    let bx = pos[0].floor() as i32;
+    let by = pos[1].floor() as i32;
+    let bz = pos[2].floor() as i32;
+    if level.can_see_sky(host, [bx, by + 1, bz]) {
+        return Step::Done("Reached the surface.".into());
+    }
+    for dy in 1..=2 {
+        let above = [bx, by + dy, bz];
+        if let Some(block) = level.block_id(host, above)
+            && block != "minecraft:air"
+            && block != "minecraft:bedrock"
+        {
+            let _ = level.destroy_block(host, above, true);
+        }
+    }
+    Step::Control(format!("walk_to {} {} {}", bx, by + 1, bz))
+}
+
+fn run_view_chest(host: &dyn ServerHost, level: LevelRef, bot: PlayerRef) -> String {
+    let Some(pos) = bot.entity().position(host) else {
+        return "Unable to locate myself.".into();
+    };
+    let bx = pos[0].floor() as i32;
+    let by = pos[1].floor() as i32;
+    let bz = pos[2].floor() as i32;
+    for dx in -6..=6 {
+        for dy in -3..=3 {
+            for dz in -6..=6 {
+                let p = [bx + dx, by + dy, bz + dz];
+                if let Some(id) = level.block_id(host, p)
+                    && (id.ends_with("chest") || id.ends_with("barrel"))
+                {
+                    return format!(
+                        "Found a {} at {} {} {}. Use chest store/take to interact with it.",
+                        clean_name(id),
+                        p[0],
+                        p[1],
+                        p[2]
+                    );
+                }
+            }
+        }
+    }
+    "No chest or barrel found nearby.".into()
 }
 
 #[cfg(test)]

@@ -2,8 +2,6 @@
 
 **Your AI teammate in Horizon.** Summon a companion on a dedicated Horizon server and talk to it naturally—by voice or text. Ask it to follow you, defend you from mobs, pick up items, or bring you what you need.
 
-> **No client mods required.** Only the server runs the mod—just download the desktop app for Windows or Linux and play using Official Horizon or Horizon Free.
-
 ---
 
 ## Features

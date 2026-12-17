@@ -17,7 +17,7 @@ Use a dedicated Horizon server on the exact Nightly shown in the release notes. 
    horizon-server --dir /path/to/server restart
    ```
 
-4. Give players the matching desktop app release link. Players do **not** need to install or build any client mod — they can join with vanilla Official Horizon or Horizon Free, run `/companion link` in-game to get a 6-letter code, and connect their desktop app to your server's bridge port (default TCP `25575`, configurable via `PLAYER2_BRIDGE_ADDR`). Operators can use `/companion assign <player>` and `/companion disable <player>` for online players. Assign also re-enables a disabled companion and retains its items.
+4. Give players the matching desktop app release link. Players can join with Official Horizon or Horizon Free, run `/companion link` in-game to get a 6-letter code, and connect their desktop app to your server's bridge port (default TCP `25575`, configurable via `PLAYER2_BRIDGE_ADDR`). Operators can use `/companion assign <player>` and `/companion disable <player>` for online players. Assign also re-enables a disabled companion and retains its items.
 
 To roll back, stop the server and restore its previous engine configuration. Restore the pre-install world backup if the previous engine cannot open the world with the mod’s registry data. The [Horizon hosting reference](https://github.com/horizon-rust/horizon/blob/main/docs/hosting.md#native-server-export) documents how native engine paths interact with server updates.
 

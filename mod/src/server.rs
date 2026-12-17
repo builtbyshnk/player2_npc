@@ -1467,7 +1467,15 @@ fn apply(
         | Intent::Equip { .. }
         | Intent::GoTo { .. }
         | Intent::Sleep {}
-        | Intent::Chest { .. } => {
+        | Intent::Chest { .. }
+        | Intent::MoveAway { .. }
+        | Intent::Discard { .. }
+        | Intent::DigDown { .. }
+        | Intent::GoToSurface {}
+        | Intent::ViewChest {}
+        | Intent::SetMode { .. }
+        | Intent::Goal { .. }
+        | Intent::EndGoal {} => {
             "Summon PlayerTwo (/companion bot) to mine, craft, build, smelt, eat, sleep, or use chests.".into()
         }
     }
@@ -1730,6 +1738,24 @@ pub(crate) fn network_input(host: &mut dyn ServerHost, player: PlayerRef) {
                 .map(|lvl| apply_weather(host, lvl, &weather))
                 .unwrap_or_else(|| "Weather unavailable.".into()),
             Some(Ok(Intent::SetTime { time })) => apply_time(host, &time),
+            Some(Ok(Intent::MoveAway { distance })) => {
+                player_bot::request(owner, crate::skills::Job::move_away(distance))
+            }
+            Some(Ok(Intent::Discard { item, count })) => {
+                player_bot::request(owner, crate::skills::Job::discard(&item, count))
+            }
+            Some(Ok(Intent::DigDown { depth })) => {
+                player_bot::request(owner, crate::skills::Job::dig_down(depth))
+            }
+            Some(Ok(Intent::GoToSurface {})) => {
+                player_bot::request(owner, crate::skills::Job::go_to_surface())
+            }
+            Some(Ok(Intent::ViewChest {})) => {
+                player_bot::request(owner, crate::skills::Job::view_chest())
+            }
+            Some(Ok(Intent::SetMode { mode, on })) => player_bot::set_mode(owner, &mode, on),
+            Some(Ok(Intent::Goal { goal })) => player_bot::set_goal(owner, Some(goal)),
+            Some(Ok(Intent::EndGoal {})) => player_bot::set_goal(owner, None),
             _ => "No reply from the provider.".into(),
         };
         outcome(host, player, text);
