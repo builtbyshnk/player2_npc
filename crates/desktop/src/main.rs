@@ -239,6 +239,7 @@ struct Panel {
     show_ai_setup: bool,
     titlebar_dragging: bool,
     server_connecting: bool,
+    server_error: Option<String>,
     available_update: Option<UpdateInfo>,
     checking_update: bool,
     installing_update: bool,
@@ -345,6 +346,7 @@ impl Panel {
             show_ai_setup: false,
             titlebar_dragging: false,
             server_connecting: false,
+            server_error: None,
             available_update: None,
             checking_update: false,
             installing_update: false,
@@ -562,6 +564,7 @@ impl Panel {
             match event {
                 ServerEvent::Linked { token, player } => {
                     self.server_connecting = false;
+                    self.server_error = None;
                     self.settings.server_token = Some(token);
                     self.settings.player_name = Some(player.clone());
                     self.save_settings_to_disk();
@@ -570,6 +573,7 @@ impl Panel {
                 }
                 ServerEvent::Connected => {
                     self.server_connecting = false;
+                    self.server_error = None;
                     self.status = "Connected to server! Ready to talk.".into();
                 }
                 ServerEvent::Disconnected(reason) => {
@@ -583,6 +587,7 @@ impl Panel {
                         self.settings.server_token = None;
                         self.save_settings_to_disk();
                     }
+                    self.server_error = Some(reason.clone());
                     self.status = reason;
                 }
             }
@@ -961,7 +966,9 @@ impl Panel {
         }
         let addr = self.server_addr.read(cx).value().trim().to_string();
         if addr.is_empty() {
-            self.status = "Enter your Minecraft server address first.".into();
+            let msg = "Enter your Minecraft server address first.";
+            self.server_error = Some(msg.into());
+            self.status = msg.into();
             cx.notify();
             return;
         }
@@ -976,10 +983,22 @@ impl Panel {
         {
             ServerAuth::Token(token.clone())
         } else if !username.is_empty() {
-            ServerAuth::Player(username)
+            let looks_like_link_code = username.len() == 6
+                && username.chars().all(|c| c.is_ascii_alphanumeric())
+                && !self
+                    .settings
+                    .player_name
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&username));
+            if looks_like_link_code {
+                ServerAuth::Link(username)
+            } else {
+                ServerAuth::Player(username)
+            }
         } else {
-            self.status =
-                "Enter your Minecraft username (e.g. Steve) or /companion link code.".into();
+            let msg = "Enter your Minecraft username (e.g. Steve) or /companion link code.";
+            self.server_error = Some(msg.into());
+            self.status = msg.into();
             cx.notify();
             return;
         };
@@ -987,6 +1006,7 @@ impl Panel {
         self.settings.server_addr = addr.clone();
         self.save_settings_to_disk();
         self.server_connecting = true;
+        self.server_error = None;
         self.status = format!("Connecting to {addr}…");
         let (voice_tx, voice_rx) = mpsc::channel();
         *self.active_voice_tx.lock().unwrap() = Some(voice_tx.clone());
@@ -1478,6 +1498,24 @@ impl Panel {
             .when(!connected, |c| {
                 c.child(Input::new(&self.link_code))
             })
+            .when_some(
+                (!connected).then_some(self.server_error.clone()).flatten(),
+                |c, err| {
+                    c.child(
+                        div()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgba(0x7c2d1233))
+                            .border_1()
+                            .border_color(rgba(0xf9731688))
+                            .text_xs()
+                            .text_color(rgb(0xfdba74))
+                            .child(err),
+                    )
+                },
+            )
             .child(
                 h_flex()
                     .w_full()

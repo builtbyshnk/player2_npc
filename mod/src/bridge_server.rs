@@ -196,7 +196,15 @@ struct Transport {
 impl Transport {
     fn accept(mut stream: TcpStream) -> io::Result<Self> {
         let mut prefix = [0u8; 4];
-        let n = stream.peek(&mut prefix)?;
+        let mut tries = 0;
+        let n = loop {
+            let n = stream.peek(&mut prefix)?;
+            if n == 0 || n == 4 || prefix[0] != b'G' || tries >= 10 {
+                break n;
+            }
+            tries += 1;
+            thread::sleep(Duration::from_millis(5));
+        };
         if n == 4 && prefix.eq_ignore_ascii_case(b"GET ") {
             ws_handshake(&mut stream)?;
             Ok(Self {
@@ -243,11 +251,19 @@ impl Transport {
 
 fn handle_client(stream: TcpStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let Ok(mut transport) = Transport::accept(stream) else {
-        return;
+    let mut transport = match Transport::accept(stream) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("player2_npc bridge accept failed: {err}");
+            return;
+        }
     };
-    let Ok(hello) = transport.read_msg::<ClientMessage>() else {
-        return;
+    let hello = match transport.read_msg::<ClientMessage>() {
+        Ok(msg) => msg,
+        Err(err) => {
+            eprintln!("player2_npc bridge handshake read failed: {err}");
+            return;
+        }
     };
     // Older desktop builds send the manual entry as AuthPlayer, even for a link code.
     let hello = match hello {
