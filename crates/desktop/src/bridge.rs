@@ -144,25 +144,29 @@ mod tests {
     #[test]
     fn resolves_tunnel_and_websocket_addresses() {
         assert_eq!(
-            normalize_server_addr("https://npc-yrn.radcolor.dev"),
-            "wss://npc-yrn.radcolor.dev"
+            normalize_server_addr("https://bridge.example.com"),
+            "wss://bridge.example.com"
         );
         assert_eq!(
-            normalize_server_addr("wss://npc-yrn.radcolor.dev"),
-            "wss://npc-yrn.radcolor.dev"
+            normalize_server_addr("wss://bridge.example.com"),
+            "wss://bridge.example.com"
         );
         assert_eq!(
             normalize_server_addr("play.example.com"),
             "play.example.com:25575"
         );
-        let survival = resolve_bridge_targets("lr-shares.tun.ply.gg");
-        assert_eq!(survival.len(), 1);
+        let ws = resolve_bridge_targets("wss://bridge.example.com");
+        assert_eq!(ws.len(), 1);
         assert!(matches!(
-            &survival[0],
-            BridgeTarget::WebSocket(url) if url == "wss://npc-yrn.radcolor.dev"
+            &ws[0],
+            BridgeTarget::WebSocket(url) if url == "wss://bridge.example.com"
         ));
-        let direct_survival = resolve_bridge_targets("katy-yrn-mcs.radcolor.dev");
-        assert_eq!(direct_survival.len(), 2);
+        let tcp = resolve_bridge_targets("play.example.com");
+        assert_eq!(tcp.len(), 1);
+        assert!(matches!(
+            &tcp[0],
+            BridgeTarget::Tcp(addr) if addr == "play.example.com:25575"
+        ));
     }
 
     #[test]
@@ -544,33 +548,9 @@ fn resolve_bridge_targets(input: &str) -> Vec<BridgeTarget> {
     let normalized = normalize_server_addr(input);
     let lower = normalized.to_ascii_lowercase();
     if lower.starts_with("ws://") || lower.starts_with("wss://") {
-        return vec![BridgeTarget::WebSocket(normalized)];
-    }
-    let host_only = input.trim().trim_end_matches('.').to_ascii_lowercase();
-    match host_only.as_str() {
-        "lr-shares.tun.ply.gg" => {
-            vec![BridgeTarget::WebSocket("wss://npc-yrn.radcolor.dev".into())]
-        }
-        "rails-tomatoes.tun.ply.gg" => {
-            vec![BridgeTarget::WebSocket("wss://npc-ynw.radcolor.dev".into())]
-        }
-        "npc-yrn.radcolor.dev" => {
-            vec![BridgeTarget::WebSocket("wss://npc-yrn.radcolor.dev".into())]
-        }
-        "npc-ynw.radcolor.dev" => {
-            vec![BridgeTarget::WebSocket("wss://npc-ynw.radcolor.dev".into())]
-        }
-        "katy-yrn-mcs.radcolor.dev" => vec![
-            BridgeTarget::Tcp("katy-yrn-mcs.radcolor.dev:25576".into()),
-            BridgeTarget::WebSocket("wss://npc-yrn.radcolor.dev".into()),
-        ],
-        "katy-ynw-mcs.radcolor.dev" => vec![
-            BridgeTarget::Tcp(format!(
-                "katy-ynw-mcs.radcolor.dev:{DEFAULT_SERVER_BRIDGE_PORT}"
-            )),
-            BridgeTarget::WebSocket("wss://npc-ynw.radcolor.dev".into()),
-        ],
-        _ => vec![BridgeTarget::Tcp(normalized)],
+        vec![BridgeTarget::WebSocket(normalized)]
+    } else {
+        vec![BridgeTarget::Tcp(normalized)]
     }
 }
 

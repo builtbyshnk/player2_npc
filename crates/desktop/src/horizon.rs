@@ -468,17 +468,17 @@ mod tests {
 
     #[test]
     fn parses_horizon_accounts_and_servers_json() {
-        let accounts_json = br#"{"accounts":[{"username":"mimikyu","selected":false}],"offline":[{"name":"radcolor","selected":true}]}"#;
+        let accounts_json = br#"{"accounts":[{"username":"Alex","selected":false}],"offline":[{"name":"Steve","selected":true}]}"#;
         let accounts = parse_accounts_json(accounts_json, "Horizon Free");
         assert_eq!(accounts.len(), 2);
-        assert_eq!(accounts[0].name, "radcolor");
+        assert_eq!(accounts[0].name, "Steve");
         assert!(accounts[0].selected);
-        assert_eq!(accounts[1].name, "mimikyu");
+        assert_eq!(accounts[1].name, "Alex");
 
         let servers_json =
-            br#"[{"name":"Creative","address":"rails-tomatoes.tun.ply.gg","icon":true}]"#;
+            br#"[{"name":"Example Server","address":"play.example.com","icon":true}]"#;
         let servers = parse_servers_json(servers_json, "Horizon Free");
         assert_eq!(servers.len(), 1);
-        assert_eq!(servers[0].address, "rails-tomatoes.tun.ply.gg");
+        assert_eq!(servers[0].address, "play.example.com");
     }
 }
