@@ -553,19 +553,19 @@ fn write_ws_frame<T: Serialize>(stream: &mut TcpStream, value: &T) -> io::Result
 
 fn write_ws_raw(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> io::Result<()> {
     let len = payload.len();
-    let mut header = Vec::with_capacity(10);
-    header.push(0x80 | (opcode & 0x0f));
+    let mut frame = Vec::with_capacity(10 + len);
+    frame.push(0x80 | (opcode & 0x0f));
     if len < 126 {
-        header.push(len as u8);
+        frame.push(len as u8);
     } else if len <= u16::MAX as usize {
-        header.push(126);
-        header.extend_from_slice(&(len as u16).to_be_bytes());
+        frame.push(126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
     } else {
-        header.push(127);
-        header.extend_from_slice(&(len as u64).to_be_bytes());
+        frame.push(127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
     }
-    stream.write_all(&header)?;
-    stream.write_all(payload)?;
+    frame.extend_from_slice(payload);
+    stream.write_all(&frame)?;
     stream.flush()
 }
 

@@ -805,6 +805,15 @@ impl BridgeConn {
             }
         }
     }
+
+    fn send_keepalive(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp { .. } => Ok(()),
+            Self::Ws(ws) => ws
+                .send(WsMessage::Ping(Vec::new().into()))
+                .map_err(ws_err_to_io),
+        }
+    }
 }
 
 fn set_ws_timeouts(
@@ -940,6 +949,7 @@ fn serve_server(
     let mut recording: Option<(Recording, Instant)> = None;
     let mut speaking = None;
     let mut ptt_was_down = false;
+    let mut last_keepalive = Instant::now();
 
     loop {
         let state = shared.lock().unwrap().clone();
@@ -953,7 +963,10 @@ fn serve_server(
                 name: state.settings.companion_name.clone(),
             })?;
             let (skin_value, skin_signature) = match &state.settings.companion_skin_value {
-                Some(v) => (Some(v.clone()), state.settings.companion_skin_signature.clone()),
+                Some(v) => (
+                    Some(v.clone()),
+                    state.settings.companion_skin_signature.clone(),
+                ),
                 None => (
                     Some(player2_npc_protocol::DEFAULT_SKIN_VALUE.to_string()),
                     Some(player2_npc_protocol::DEFAULT_SKIN_SIGNATURE.to_string()),
@@ -1021,6 +1034,11 @@ fn serve_server(
                     }
                 }
             }
+        }
+
+        if last_keepalive.elapsed() >= Duration::from_secs(30) {
+            conn.send_keepalive()?;
+            last_keepalive = Instant::now();
         }
 
         match conn.poll_next() {

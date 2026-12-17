@@ -122,9 +122,9 @@ impl Follow {
             p.yaw += turn.clamp(-30., 30.);
         }
         let mut pos = [p.x, p.y, p.z];
-        let in_water = self
-            .terrain
-            .in_water([p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]);
+        let in_water =
+            self.terrain
+                .in_water([p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]);
         if in_water && pos[1] < floor + 0.1 {
             self.velocity = self.velocity.max(0.18);
         }

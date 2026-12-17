@@ -69,8 +69,7 @@ impl ActionCmd {
             }
             "use_item" => {
                 let slot: i16 = words.next()?.parse().ok()?;
-                (words.next().is_none() && (0..9).contains(&slot))
-                    .then_some(Self::UseItem { slot })
+                (words.next().is_none() && (0..9).contains(&slot)).then_some(Self::UseItem { slot })
             }
             "attack" => {
                 let id: i32 = words.next()?.parse().ok()?;

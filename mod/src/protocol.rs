@@ -16,7 +16,9 @@ pub const DEFAULT_SKIN_SIGNATURE: &str = "ogRAtu6uhzE6U4h/YxN5NXvGI83ctCh371s44e
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Intent {
-    Chat { text: String },
+    Chat {
+        text: String,
+    },
     Follow {},
     Stay {},
     Stop {},
@@ -24,23 +26,61 @@ pub enum Intent {
     GiveAll {},
     CollectDrops {},
     Defend {},
-    Attack { mob: String },
-    Hunt { mob: String },
-    Transfer { item: String, count: u16 },
-    Deposit { item: String, count: u16 },
-    Mine { block: String, count: u16 },
-    Place { block: String, count: u16 },
-    Build { structure: String },
-    Craft { item: String, count: u16 },
-    Smelt { item: String, count: u16 },
+    Attack {
+        mob: String,
+    },
+    Hunt {
+        mob: String,
+    },
+    Transfer {
+        item: String,
+        count: u16,
+    },
+    Deposit {
+        item: String,
+        count: u16,
+    },
+    Mine {
+        block: String,
+        count: u16,
+    },
+    Place {
+        block: String,
+        count: u16,
+    },
+    Build {
+        structure: String,
+    },
+    Craft {
+        item: String,
+        count: u16,
+    },
+    Smelt {
+        item: String,
+        count: u16,
+    },
     Eat {},
-    Equip { item: String },
-    GoTo { x: i32, y: i32, z: i32 },
+    Equip {
+        item: String,
+    },
+    GoTo {
+        x: i32,
+        y: i32,
+        z: i32,
+    },
     Sleep {},
-    Chest { mode: String, item: String, count: u16 },
+    Chest {
+        mode: String,
+        item: String,
+        count: u16,
+    },
     Status {},
-    SetWeather { weather: String },
-    SetTime { time: String },
+    SetWeather {
+        weather: String,
+    },
+    SetTime {
+        time: String,
+    },
 }
 
 impl Intent {
@@ -56,7 +96,14 @@ impl Intent {
             }
             Self::Build { structure } => matches!(
                 structure.as_str(),
-                "shelter" | "hut" | "pillar" | "bridge" | "wall" | "platform" | "staircase" | "torch"
+                "shelter"
+                    | "hut"
+                    | "pillar"
+                    | "bridge"
+                    | "wall"
+                    | "platform"
+                    | "staircase"
+                    | "torch"
             ),
             Self::Craft { item, count } | Self::Smelt { item, count } => {
                 resource_id(item) && (1..=64).contains(count)

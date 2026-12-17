@@ -239,8 +239,6 @@ struct Panel {
     show_ai_setup: bool,
     titlebar_dragging: bool,
     server_connecting: bool,
-    manual_server_input: bool,
-    manual_player_input: bool,
     available_update: Option<UpdateInfo>,
     checking_update: bool,
     installing_update: bool,
@@ -328,7 +326,7 @@ impl Panel {
             }),
             link_code: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Your Minecraft username (e.g. Steve)")
+                    .placeholder("6-letter /companion link code, or Minecraft username")
                     .default_value(settings.player_name.clone().unwrap_or_default())
             }),
             launcher: cx.new(|cx| {
@@ -347,8 +345,6 @@ impl Panel {
             show_ai_setup: false,
             titlebar_dragging: false,
             server_connecting: false,
-            manual_server_input: false,
-            manual_player_input: false,
             available_update: None,
             checking_update: false,
             installing_update: false,
@@ -756,8 +752,8 @@ impl Panel {
         self.status = format!("Fetching skin for {username}…");
         let sender = self.sender.clone();
         std::thread::spawn(move || {
-            let result = fetch_mojang_skin(&username)
-                .map(|(value, sig, png)| (username, value, sig, png));
+            let result =
+                fetch_mojang_skin(&username).map(|(value, sig, png)| (username, value, sig, png));
             let _ = sender.send(ResultEvent::UsernameSkinFetched(result));
         });
         cx.notify();
@@ -982,7 +978,8 @@ impl Panel {
         } else if !username.is_empty() {
             ServerAuth::Player(username)
         } else {
-            self.status = "Enter your Minecraft username (e.g. Steve) or /companion link code.".into();
+            self.status =
+                "Enter your Minecraft username (e.g. Steve) or /companion link code.".into();
             cx.notify();
             return;
         };
@@ -1445,43 +1442,9 @@ impl Panel {
                     )
                 },
             )
-            .when(
-                !connected
-                    && (self.manual_server_input
-                        || (self.detected_servers.is_empty()
-                            && self.settings.server_addr.trim().is_empty())),
-                |c| {
-                    c.child(Input::new(&self.server_addr)).when(
-                        !self.detected_servers.is_empty()
-                            || !self.settings.server_addr.trim().is_empty(),
-                        |c| {
-                            c.child(
-                                button("hide-manual-srv", "Use server list", false).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.manual_server_input = false;
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                        },
-                    )
-                },
-            )
-            .when(
-                !connected
-                    && !self.manual_server_input
-                    && (!self.detected_servers.is_empty()
-                        || !self.settings.server_addr.trim().is_empty()),
-                |c| {
-                    c.child(
-                        button("show-manual-srv", "Enter address / wss:// manually", false)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.manual_server_input = true;
-                                cx.notify();
-                            })),
-                    )
-                },
-            )
+            .when(!connected, |c| {
+                c.child(Input::new(&self.server_addr))
+            })
             .when(!connected && !self.detected_accounts.is_empty(), |c| {
                 let current_user = self.link_code.read(cx).value().trim().to_string();
                 c.child(
@@ -1493,7 +1456,7 @@ impl Panel {
                             div()
                                 .text_xs()
                                 .text_color(muted)
-                                .child("Logged-in Horizon Players (click to select):"),
+                                .child("Logged-in Horizon Players (click to select, or enter /companion link code below):"),
                         )
                         .child(h_flex().gap_2().flex_wrap().children(
                             self.detected_accounts.iter().enumerate().map(|(idx, acc)| {
@@ -1502,7 +1465,6 @@ impl Panel {
                                 let selected = current_user.eq_ignore_ascii_case(&uname);
                                 button(("detected-acc", idx), label, selected).on_click(
                                     cx.listener(move |this, _, window, cx| {
-                                        this.manual_player_input = false;
                                         this.link_code.update(cx, |input, cx| {
                                             input.set_value(uname.clone(), window, cx)
                                         });
@@ -1513,37 +1475,9 @@ impl Panel {
                         )),
                 )
             })
-            .when(
-                !connected && (self.manual_player_input || self.detected_accounts.is_empty()),
-                |c| {
-                    c.child(Input::new(&self.link_code)).when(
-                        !self.detected_accounts.is_empty(),
-                        |c| {
-                            c.child(
-                                button("hide-manual-acc", "Use player list", false).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.manual_player_input = false;
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                        },
-                    )
-                },
-            )
-            .when(
-                !connected && !self.manual_player_input && !self.detected_accounts.is_empty(),
-                |c| {
-                    c.child(
-                        button("show-manual-acc", "Enter username manually", false).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.manual_player_input = true;
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                },
-            )
+            .when(!connected, |c| {
+                c.child(Input::new(&self.link_code))
+            })
             .child(
                 h_flex()
                     .w_full()

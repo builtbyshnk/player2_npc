@@ -149,8 +149,10 @@ impl Terrain {
                     | "bubble_column"
             ) {
                 Cell::Avoid
-            } else if matches!(name, "water" | "seagrass" | "tall_seagrass" | "kelp" | "kelp_plant")
-                || fluid
+            } else if matches!(
+                name,
+                "water" | "seagrass" | "tall_seagrass" | "kelp" | "kelp_plant"
+            ) || fluid
             {
                 Cell::Water
             } else if is_passable_non_solid(name) {
@@ -254,7 +256,9 @@ impl Terrain {
                 matches!(self.cell([x, y + 2, z]), Cell::Open | Cell::Water)
                     && matches!(self.cell([i, j + 2, k]), Cell::Open | Cell::Water)
             }
-            -3..=-1 => (j + 1..=y + 1).all(|cy| matches!(self.cell([i, cy, k]), Cell::Open | Cell::Water)),
+            -3..=-1 => {
+                (j + 1..=y + 1).all(|cy| matches!(self.cell([i, cy, k]), Cell::Open | Cell::Water))
+            }
             _ => false,
         }
     }

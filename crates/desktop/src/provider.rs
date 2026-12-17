@@ -301,19 +301,22 @@ pub fn sign_skin_png(
 ) -> Result<(String, Option<String>), String> {
     use sha2::{Digest, Sha256};
 
+    type SkinCache = std::collections::HashMap<String, (String, Option<String>)>;
+
+    let load_cache = |path: &std::path::Path| -> SkinCache {
+        std::fs::read(path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<SkinCache>(&raw).ok())
+            .unwrap_or_default()
+    };
+
     let hash: String = Sha256::digest(png_bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
     if let Some(dir) = cache_dir {
         let cache_file = dir.join("skin-cache.json");
-        if let Ok(raw) = std::fs::read(&cache_file)
-            && let Ok(map) =
-                serde_json::from_slice::<std::collections::HashMap<String, (String, Option<String>)>>(
-                    &raw,
-                )
-            && let Some(cached) = map.get(&hash)
-        {
+        if let Some(cached) = load_cache(&cache_file).get(&hash) {
             return Ok(cached.clone());
         }
     }
@@ -359,15 +362,7 @@ pub fn sign_skin_png(
     if let Some(dir) = cache_dir {
         let _ = std::fs::create_dir_all(dir);
         let cache_file = dir.join("skin-cache.json");
-        let mut map = std::fs::read(&cache_file)
-            .ok()
-            .and_then(|raw| {
-                serde_json::from_slice::<std::collections::HashMap<String, (String, Option<String>)>>(
-                    &raw,
-                )
-                .ok()
-            })
-            .unwrap_or_default();
+        let mut map = load_cache(&cache_file);
         map.insert(hash, (value.clone(), signature.clone()));
         if let Ok(bytes) = serde_json::to_vec_pretty(&map) {
             let _ = std::fs::write(cache_file, bytes);
@@ -470,10 +465,7 @@ fn decode_base64_str(input: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     };
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if clean.len() % 4 != 0 {
         return None;
     }

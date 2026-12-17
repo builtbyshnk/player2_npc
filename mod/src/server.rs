@@ -668,7 +668,10 @@ fn collect_dropped_items(host: &mut dyn ServerHost, player: PlayerRef, body: Bod
     }
 }
 
-fn summarize_item_counts(entries: impl Iterator<Item = (String, u32)>, limit: usize) -> Vec<String> {
+fn summarize_item_counts(
+    entries: impl Iterator<Item = (String, u32)>,
+    limit: usize,
+) -> Vec<String> {
     let mut totals = std::collections::BTreeMap::<String, u32>::new();
     for (id, count) in entries {
         let name = id.trim_start_matches("minecraft:").replace('_', " ");
@@ -1587,9 +1590,7 @@ pub(crate) fn apply_appearance(
                 .entity()
                 .set_custom_name(host, Some(Text::literal(label)));
             let team_id = format!("p2_{:08x}", (owner & 0xffff_ffff) as u32);
-            let team = host
-                .team(&team_id)
-                .or_else(|| host.add_team(&team_id).ok());
+            let team = host.team(&team_id).or_else(|| host.add_team(&team_id).ok());
             if let Some(team) = team {
                 let _ = host.team_set_color(team.clone(), Some(TeamColor::Aqua));
                 let _ = host.team_join(team, ScoreHolder::Player(bot));

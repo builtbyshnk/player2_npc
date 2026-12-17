@@ -97,7 +97,9 @@ fn material(id: &str) -> Option<(f32, &str)> {
 fn item_id(raw: &str) -> String {
     format!(
         "minecraft:{}",
-        raw.trim().to_ascii_lowercase().trim_start_matches("minecraft:")
+        raw.trim()
+            .to_ascii_lowercase()
+            .trim_start_matches("minecraft:")
     )
 }
 
@@ -327,9 +329,11 @@ impl Job {
             ["place", block, count] if amount(count, 32).is_some() => {
                 Ok(Self::place(block, amount(count, 32).unwrap() as u16))
             }
-            ["build", structure @ ("shelter" | "hut" | "pillar" | "bridge" | "wall" | "platform" | "staircase" | "torch")] => {
-                Ok(Self::build(structure))
-            }
+            [
+                "build",
+                structure @ ("shelter" | "hut" | "pillar" | "bridge" | "wall" | "platform"
+                | "staircase" | "torch"),
+            ] => Ok(Self::build(structure)),
             ["craft", item] => Ok(Self::craft(item, 1)),
             ["craft", item, count] if amount(count, 64).is_some() => {
                 Ok(Self::craft(item, amount(count, 64).unwrap() as u16))
@@ -354,7 +358,9 @@ impl Job {
                 };
                 match n {
                     Some(count) => new_mining(kind, count),
-                    None => Err("Try mine dirt 2, mine oak_log 1 or mine stone 3. Use 1–16 blocks."),
+                    None => {
+                        Err("Try mine dirt 2, mine oak_log 1 or mine stone 3. Use 1–16 blocks.")
+                    }
                 }
             }
             _ => return None,
@@ -415,7 +421,9 @@ impl Job {
             }
             Self::Mine(m) => return m.tick(host, level, bot),
             Self::Place(p) => return p.tick(host, owner, level, bot),
-            Self::Craft { item, count, age } => return tick_craft(host, level, bot, item, *count, age),
+            Self::Craft { item, count, age } => {
+                return tick_craft(host, level, bot, item, *count, age);
+            }
             Self::Smelt(s) => return s.tick(host, level, bot),
             Self::Chest(c) => return c.tick(host, level, bot),
             Self::Combat(c) => return c.tick(host, owner, level, bot),
@@ -485,7 +493,14 @@ fn status_report(host: &dyn ServerHost, owner: PlayerRef, bot: PlayerRef) -> Str
     let pos = bot
         .entity()
         .position(host)
-        .map(|p| format!("{}, {}, {}", p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32))
+        .map(|p| {
+            format!(
+                "{}, {}, {}",
+                p[0].floor() as i32,
+                p[1].floor() as i32,
+                p[2].floor() as i32
+            )
+        })
         .unwrap_or_else(|| "unknown pos".into());
     let gm = if bot.is_creative(host) == Some(true) {
         "creative"
@@ -493,7 +508,10 @@ fn status_report(host: &dyn ServerHost, owner: PlayerRef, bot: PlayerRef) -> Str
         "survival"
     };
     let mode = crate::player_bot::mode_label(owner.uuid());
-    format!("Status: {hp}, {food}, mode {mode} ({gm}), at ({pos}). {}", summary(host, bot))
+    format!(
+        "Status: {hp}, {food}, mode {mode} ({gm}), at ({pos}). {}",
+        summary(host, bot)
+    )
 }
 
 fn open(
@@ -1079,7 +1097,8 @@ impl Placing {
             };
             let _ = static_id;
             for i in 0..i32::from(self.explicit_line) {
-                self.targets.push(([anchor[0] + i, anchor[1], anchor[2]], ""));
+                self.targets
+                    .push(([anchor[0] + i, anchor[1], anchor[2]], ""));
             }
         } else {
             self.targets = blueprint(anchor, &self.label);
@@ -1158,7 +1177,10 @@ impl Placing {
                 slot, support[0], support[1], support[2], face
             ));
         }
-        Step::Done(format!("Finished {} ({} blocks placed).", self.label, self.done))
+        Step::Done(format!(
+            "Finished {} ({} blocks placed).",
+            self.label, self.done
+        ))
     }
 }
 
@@ -1201,7 +1223,10 @@ fn tick_craft(
         .cloned()
         .collect();
     if matching.is_empty() {
-        return Step::Done(format!("No crafting recipe found for {}.", clean_name(item)));
+        return Step::Done(format!(
+            "No crafting recipe found for {}.",
+            clean_name(item)
+        ));
     }
     let Some(feet) = bot.entity().position(host) else {
         return Step::Done("Missing position.".into());
@@ -1407,7 +1432,10 @@ impl Smelting {
                 is_fuel_item(&r.item().id(host)).then(|| (slot, r, inv.amount(host, slot)))
             });
             if matched_input_slot.is_none() && handler.amount(host, 2) == 0 {
-                return Step::Done(format!("No smeltable input found for {}.", clean_name(&self.item)));
+                return Step::Done(format!(
+                    "No smeltable input found for {}.",
+                    clean_name(&self.item)
+                ));
             }
             let _ = host.transaction(|host, tx| {
                 if let Some((slot, r, amt)) = matched_input_slot {
@@ -1448,10 +1476,7 @@ impl Smelting {
             }
         }
         if handler.amount(host, 0) == 0 && self.age > 5 {
-            return Step::Done(format!(
-                "Smelted and collected {} item(s).",
-                self.collected
-            ));
+            return Step::Done(format!("Smelted and collected {} item(s).", self.collected));
         }
         Step::Control("false 0 0 0".into())
     }
@@ -1821,9 +1846,9 @@ fn tick_sleep(host: &dyn ServerHost, level: LevelRef, bot: PlayerRef, age: &mut 
     let Some(feet) = bot.entity().position(host) else {
         return Step::Done("Missing position.".into());
     };
-    let Some((bed_pos, _)) = nearest_block(host, level, feet, 14, -2..=4, |id| {
-        id.ends_with("_bed")
-    }) else {
+    let Some((bed_pos, _)) =
+        nearest_block(host, level, feet, 14, -2..=4, |id| id.ends_with("_bed"))
+    else {
         return Step::Done("No bed nearby within 14 blocks.".into());
     };
     if squared_distance(feet, center(bed_pos)) > 4.0 * 4.0 {
@@ -1976,7 +2001,12 @@ impl CombatJob {
             if let Some(living) = host.living(bot.entity()) {
                 living.swing(host, Hand::Main, true);
             }
-            if host.living(target).and_then(|l| l.health(host)).unwrap_or(1.0) <= 4.0 {
+            if host
+                .living(target)
+                .and_then(|l| l.health(host))
+                .unwrap_or(1.0)
+                <= 4.0
+            {
                 self.kills += 1;
             }
             return Step::Control(format!(
@@ -2044,9 +2074,18 @@ mod tests {
         assert!(blueprint([0, 64, 0], "unknown").is_empty());
         assert!(Job::from_mine("stone", 32).is_ok());
         assert!(Job::from_mine("stone", 33).is_err());
-        assert!(matches!(Job::parse("build shelter"), Some(Ok(Job::Place(_)))));
-        assert!(matches!(Job::parse("craft torch 4"), Some(Ok(Job::Craft { count: 4, .. }))));
-        assert!(matches!(Job::parse("smelt iron_ingot 2"), Some(Ok(Job::Smelt(_)))));
+        assert!(matches!(
+            Job::parse("build shelter"),
+            Some(Ok(Job::Place(_)))
+        ));
+        assert!(matches!(
+            Job::parse("craft torch 4"),
+            Some(Ok(Job::Craft { count: 4, .. }))
+        ));
+        assert!(matches!(
+            Job::parse("smelt iron_ingot 2"),
+            Some(Ok(Job::Smelt(_)))
+        ));
         assert!(matches!(Job::parse("defend me"), Some(Ok(Job::Combat(_)))));
         assert!(matches!(Job::parse("status"), Some(Ok(Job::Status))));
     }
