@@ -9,7 +9,7 @@ Unicode true
 !endif
 
 Name "${APP_NAME}"
-OutFile "..\dist\Player2NPC-Setup-x64.exe"
+OutFile "..\dist\Player2NPC-v${APP_VERSION}-Setup-x64.exe"
 InstallDir "$LOCALAPPDATA\Programs\Player 2 NPC"
 InstallDirRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Player 2 NPC" "InstallLocation"
 RequestExecutionLevel user

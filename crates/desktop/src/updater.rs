@@ -47,14 +47,42 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     }
 }
 
-fn target_asset_name() -> Option<&'static str> {
+fn target_asset_suffix() -> Option<&'static str> {
     if cfg!(target_os = "windows") {
-        Some("Player2NPC-Setup-x64.exe")
+        Some("Setup-x64.exe")
     } else if cfg!(target_os = "linux") {
-        Some("Player2NPC-linux-x86_64.AppImage")
+        Some("linux-x86_64.AppImage")
     } else {
         None
     }
+}
+
+fn find_matching_asset<'a>(
+    assets: &'a [Value],
+    tag: &str,
+    suffix: &str,
+) -> Option<(&'a str, &'a str)> {
+    let versioned = format!("Player2NPC-{tag}-{suffix}");
+    let legacy = format!("Player2NPC-{suffix}");
+    let matched = assets
+        .iter()
+        .find(|asset| asset["name"].as_str() == Some(versioned.as_str()))
+        .or_else(|| {
+            assets.iter().find(|asset| {
+                asset["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("Player2NPC-") && name.ends_with(suffix))
+            })
+        })
+        .or_else(|| {
+            assets
+                .iter()
+                .find(|asset| asset["name"].as_str() == Some(legacy.as_str()))
+        })?;
+    Some((
+        matched["name"].as_str()?,
+        matched["browser_download_url"].as_str()?,
+    ))
 }
 
 fn build_client(timeout: Duration) -> Result<Client, String> {
@@ -67,7 +95,7 @@ fn build_client(timeout: Duration) -> Result<Client, String> {
 }
 
 pub fn check_for_update() -> Result<Option<UpdateInfo>, String> {
-    let Some(asset_name) = target_asset_name() else {
+    let Some(suffix) = target_asset_suffix() else {
         return Ok(None);
     };
     let client = build_client(Duration::from_secs(12))?;
@@ -97,12 +125,10 @@ pub fn check_for_update() -> Result<Option<UpdateInfo>, String> {
     let assets = release["assets"]
         .as_array()
         .ok_or_else(|| "Release metadata is missing assets.".to_string())?;
-    let download_url = assets
-        .iter()
-        .find(|asset| asset["name"].as_str() == Some(asset_name))
-        .and_then(|asset| asset["browser_download_url"].as_str())
-        .map(str::to_owned)
-        .ok_or_else(|| format!("Release {tag} does not include {asset_name}."))?;
+    let (matched_name, download_url) = find_matching_asset(assets, tag, suffix)
+        .ok_or_else(|| format!("Release {tag} does not include a {suffix} installer."))?;
+    let asset_name = matched_name.to_owned();
+    let download_url = download_url.to_owned();
     let sha256_url = assets
         .iter()
         .find(|asset| asset["name"].as_str() == Some("SHA256SUMS"))
@@ -117,7 +143,7 @@ pub fn check_for_update() -> Result<Option<UpdateInfo>, String> {
     Ok(Some(UpdateInfo {
         version,
         tag: tag.to_owned(),
-        asset_name: asset_name.to_owned(),
+        asset_name,
         download_url,
         sha256_url,
         release_url,

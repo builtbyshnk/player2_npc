@@ -49,13 +49,15 @@ jobs:
         shell: pwsh
         run: |
           New-Item -Path dist -ItemType Directory -Force
+          $versionNum = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $Matches[1] } else { (Get-Content Cargo.toml | Select-String 'version = "([^"]+)"').Matches[0].Groups[1].Value }
           $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
           if (-not (Test-Path -LiteralPath $nsis)) { choco install nsis --yes }
-          & $nsis packaging/windows.nsi
+          & $nsis "/DAPP_VERSION=$versionNum" packaging/windows.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - if: runner.os == 'Linux'
         shell: bash
         run: |
+          VERSION_TAG=$([[ "${GITHUB_REF_NAME:-}" == v* ]] && echo "$GITHUB_REF_NAME" || echo "v$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')")
           mkdir -p dist AppDir/usr/share/doc/player2_npc AppDir/usr/share/player2_npc
           cp LICENSE AppDir/usr/share/doc/player2_npc/
           cp mod/target/horizon-mod/player2_npc.hmod AppDir/usr/share/player2_npc/
@@ -65,10 +67,11 @@ jobs:
           install -Dm644 packaging/player2_npc.svg AppDir/usr/share/icons/hicolor/scalable/apps/player2_npc.svg
           curl --fail --silent --show-error --location https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage -o linuxdeploy.AppImage
           chmod +x linuxdeploy.AppImage
-          APPIMAGE_EXTRACT_AND_RUN=1 OUTPUT=Player2NPC-linux-x86_64.AppImage ./linuxdeploy.AppImage \
+          APPIMAGE_NAME="Player2NPC-${VERSION_TAG}-linux-x86_64.AppImage"
+          APPIMAGE_EXTRACT_AND_RUN=1 OUTPUT="$APPIMAGE_NAME" ./linuxdeploy.AppImage \
             --appdir AppDir --executable target/release/player2_npc \
             --desktop-file packaging/player2_npc.desktop --icon-file packaging/player2_npc.svg --output appimage
-          mv Player2NPC-linux-x86_64.AppImage dist/
+          mv "$APPIMAGE_NAME" dist/
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ runner.os }}
@@ -92,5 +95,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          if [ -f player2_npc.hmod ]; then
+            mv player2_npc.hmod "player2_npc-${RELEASE_TAG}.hmod"
+          fi
           sha256sum -- * > SHA256SUMS
           gh release create "$RELEASE_TAG" --verify-tag --generate-notes --title "Player 2 NPC $RELEASE_TAG" -- ./*
