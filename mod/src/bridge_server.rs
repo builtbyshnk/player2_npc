@@ -2,10 +2,12 @@ use crate::protocol::{
     ClientMessage, DEFAULT_SERVER_BRIDGE_PORT, ServerMessage, VERSION, read_frame, write_frame,
 };
 use crate::server;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, mpsc};
@@ -133,49 +135,99 @@ pub fn send(uuid: u128, message: &ServerMessage) -> bool {
         .is_some_and(|(_, tx)| tx.send(message.clone()).is_ok())
 }
 
-fn handle_client(mut stream: TcpStream) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransportKind {
+    Raw,
+    WebSocket,
+}
+
+struct Transport {
+    stream: TcpStream,
+    kind: TransportKind,
+}
+
+impl Transport {
+    fn accept(mut stream: TcpStream) -> io::Result<Self> {
+        let mut prefix = [0u8; 4];
+        let n = stream.peek(&mut prefix)?;
+        if n == 4 && prefix.eq_ignore_ascii_case(b"GET ") {
+            ws_handshake(&mut stream)?;
+            Ok(Self {
+                stream,
+                kind: TransportKind::WebSocket,
+            })
+        } else {
+            Ok(Self {
+                stream,
+                kind: TransportKind::Raw,
+            })
+        }
+    }
+
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            stream: self.stream.try_clone()?,
+            kind: self.kind,
+        })
+    }
+
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        self.stream.set_read_timeout(dur)
+    }
+
+    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        self.stream.shutdown(how)
+    }
+
+    fn read_msg<T: DeserializeOwned>(&mut self) -> io::Result<T> {
+        match self.kind {
+            TransportKind::Raw => read_frame(&mut self.stream),
+            TransportKind::WebSocket => read_ws_frame(&mut self.stream),
+        }
+    }
+
+    fn write_msg<T: Serialize>(&mut self, msg: &T) -> io::Result<()> {
+        match self.kind {
+            TransportKind::Raw => write_frame(&mut self.stream, msg),
+            TransportKind::WebSocket => write_ws_frame(&mut self.stream, msg),
+        }
+    }
+}
+
+fn handle_client(stream: TcpStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let Ok(hello) = read_frame::<_, ClientMessage>(&mut stream) else {
+    let Ok(mut transport) = Transport::accept(stream) else {
+        return;
+    };
+    let Ok(hello) = transport.read_msg::<ClientMessage>() else {
         return;
     };
     let (uuid, reply) = match hello {
         ClientMessage::AuthPlayer { version, player } => {
             if version != VERSION {
-                let _ = write_frame(
-                    &mut stream,
-                    &ServerMessage::AuthError {
-                        message: "Protocol version mismatch. Update Player 2 NPC.".into(),
-                    },
-                );
+                let _ = transport.write_msg(&ServerMessage::AuthError {
+                    message: "Protocol version mismatch. Update Player 2 NPC.".into(),
+                });
                 return;
             }
             let key = player.trim().to_ascii_lowercase();
             if key.is_empty() {
-                let _ = write_frame(
-                    &mut stream,
-                    &ServerMessage::AuthError {
-                        message: "Enter your Minecraft username first.".into(),
-                    },
-                );
+                let _ = transport.write_msg(&ServerMessage::AuthError {
+                    message: "Enter your Minecraft username first.".into(),
+                });
                 return;
             }
             if !is_allowed_player(&player) {
-                let _ = write_frame(
-                    &mut stream,
-                    &ServerMessage::AuthError {
-                        message: "Player 2 NPC is not enabled for your account.".into(),
-                    },
-                );
+                let _ = transport.write_msg(&ServerMessage::AuthError {
+                    message: "Player 2 NPC is not enabled for your account.".into(),
+                });
                 return;
             }
             let mut bridge = BRIDGE.lock().unwrap();
             let Some((uuid, canonical)) = bridge.players_by_name.get(&key).cloned() else {
-                let _ = write_frame(
-                    &mut stream,
-                    &ServerMessage::AuthError {
-                        message: format!("Join the server as {player} first, then click Connect."),
-                    },
-                );
+                let _ = transport.write_msg(&ServerMessage::AuthError {
+                    message: format!("Join the server as {player} first, then click Connect."),
+                });
                 return;
             };
             let token = generate_token();
@@ -193,12 +245,9 @@ fn handle_client(mut stream: TcpStream) {
         }
         ClientMessage::Link { version, code } => {
             if version != VERSION {
-                let _ = write_frame(
-                    &mut stream,
-                    &ServerMessage::AuthError {
-                        message: "Protocol version mismatch. Update Player 2 NPC.".into(),
-                    },
-                );
+                let _ = transport.write_msg(&ServerMessage::AuthError {
+                    message: "Protocol version mismatch. Update Player 2 NPC.".into(),
+                });
                 return;
             }
             let normalized = code.trim().to_ascii_uppercase();
@@ -206,13 +255,10 @@ fn handle_client(mut stream: TcpStream) {
             let now = Instant::now();
             bridge.codes.retain(|_, (_, _, expires)| *expires > now);
             let Some((uuid, player, _)) = bridge.codes.remove(&normalized) else {
-                let _ = write_frame(
-                    &mut stream,
-                    &ServerMessage::AuthError {
-                        message: "Invalid or expired link code. Run /companion link in-game."
-                            .into(),
-                    },
-                );
+                let _ = transport.write_msg(&ServerMessage::AuthError {
+                    message: "Invalid or expired link code. Run /companion link in-game."
+                        .into(),
+                });
                 return;
             };
             let token = generate_token();
@@ -222,23 +268,17 @@ fn handle_client(mut stream: TcpStream) {
         }
         ClientMessage::Auth { version, token } => {
             if version != VERSION {
-                let _ = write_frame(
-                    &mut stream,
-                    &ServerMessage::AuthError {
-                        message: "Protocol version mismatch. Update Player 2 NPC.".into(),
-                    },
-                );
+                let _ = transport.write_msg(&ServerMessage::AuthError {
+                    message: "Protocol version mismatch. Update Player 2 NPC.".into(),
+                });
                 return;
             }
             let bridge = BRIDGE.lock().unwrap();
             let Some((uuid, _)) = bridge.tokens.get(token.trim()).cloned() else {
-                let _ = write_frame(
-                    &mut stream,
-                    &ServerMessage::AuthError {
-                        message: "Session expired. Run /companion link in-game to reconnect."
-                            .into(),
-                    },
-                );
+                let _ = transport.write_msg(&ServerMessage::AuthError {
+                    message: "Session expired. Run /companion link in-game to reconnect."
+                        .into(),
+                });
                 return;
             };
             (uuid, ServerMessage::Welcome)
@@ -246,12 +286,12 @@ fn handle_client(mut stream: TcpStream) {
         _ => return,
     };
 
-    let _ = stream.set_read_timeout(None);
-    if write_frame(&mut stream, &reply).is_err() {
+    let _ = transport.set_read_timeout(None);
+    if transport.write_msg(&reply).is_err() {
         return;
     }
 
-    let Ok(mut writer_stream) = stream.try_clone() else {
+    let Ok(mut writer_stream) = transport.try_clone() else {
         return;
     };
     let conn_id = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
@@ -264,18 +304,18 @@ fn handle_client(mut stream: TcpStream) {
 
     let writer = thread::spawn(move || {
         while let Ok(msg) = rx.recv() {
-            if write_frame(&mut writer_stream, &msg).is_err() {
+            if writer_stream.write_msg(&msg).is_err() {
                 break;
             }
         }
         let _ = writer_stream.shutdown(Shutdown::Both);
     });
 
-    while let Ok(message) = read_frame::<_, ClientMessage>(&mut stream) {
+    while let Ok(message) = transport.read_msg::<ClientMessage>() {
         server::receive_uuid(uuid, message);
     }
 
-    let _ = stream.shutdown(Shutdown::Both);
+    let _ = transport.shutdown(Shutdown::Both);
     let _ = writer.join();
 
     let mut bridge = BRIDGE.lock().unwrap();
@@ -322,4 +362,239 @@ fn generate_code() -> String {
 
 fn generate_token() -> String {
     entropy_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn ws_handshake(stream: &mut TcpStream) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        if buf.len() >= 8192 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WebSocket HTTP header too large",
+            ));
+        }
+        stream.read_exact(&mut byte)?;
+        buf.push(byte[0]);
+    }
+    let headers = std::str::from_utf8(&buf)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 HTTP headers"))?;
+    let key = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("sec-websocket-key")
+                .then(|| value.trim())
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing Sec-WebSocket-Key"))?;
+
+    let mut accept_input = String::with_capacity(key.len() + 36);
+    accept_input.push_str(key);
+    accept_input.push_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let accept = base64_encode(&sha1_digest(accept_input.as_bytes()));
+
+    let response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    stream.write_all(response.as_bytes())?;
+    stream.flush()
+}
+
+fn read_ws_frame<T: DeserializeOwned>(stream: &mut TcpStream) -> io::Result<T> {
+    use crate::protocol::MAX_FRAME;
+    let mut message = Vec::new();
+    loop {
+        let mut header = [0u8; 2];
+        stream.read_exact(&mut header)?;
+        let fin = (header[0] & 0x80) != 0;
+        let opcode = header[0] & 0x0f;
+        let masked = (header[1] & 0x80) != 0;
+        let len_code = header[1] & 0x7f;
+        let len = match len_code {
+            126 => {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext)?;
+                u16::from_be_bytes(ext) as usize
+            }
+            127 => {
+                let mut ext = [0u8; 8];
+                stream.read_exact(&mut ext)?;
+                let n = u64::from_be_bytes(ext);
+                usize::try_from(n).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "WebSocket frame too large")
+                })?
+            }
+            n => n as usize,
+        };
+        if len > MAX_FRAME || message.len() + len > MAX_FRAME {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WebSocket frame exceeds limit",
+            ));
+        }
+        let mut mask = [0u8; 4];
+        if masked {
+            stream.read_exact(&mut mask)?;
+        }
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload)?;
+        if masked {
+            for (idx, byte) in payload.iter_mut().enumerate() {
+                *byte ^= mask[idx % 4];
+            }
+        }
+        match opcode {
+            0x8 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "WebSocket closed",
+                ));
+            }
+            0x9 => {
+                write_ws_raw(stream, 0xA, &payload)?;
+            }
+            0xA => {}
+            0x0 | 0x1 | 0x2 => {
+                message.extend_from_slice(&payload);
+                if fin {
+                    return serde_json::from_slice(&message)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+                }
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unsupported WebSocket opcode",
+                ));
+            }
+        }
+    }
+}
+
+fn write_ws_frame<T: Serialize>(stream: &mut TcpStream, value: &T) -> io::Result<()> {
+    let bytes =
+        serde_json::to_vec(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_ws_raw(stream, 0x1, &bytes)
+}
+
+fn write_ws_raw(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> io::Result<()> {
+    let len = payload.len();
+    let mut header = Vec::with_capacity(10);
+    header.push(0x80 | (opcode & 0x0f));
+    if len < 126 {
+        header.push(len as u8);
+    } else if len <= u16::MAX as usize {
+        header.push(126);
+        header.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        header.push(127);
+        header.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    stream.write_all(&header)?;
+    stream.write_all(payload)?;
+    stream.flush()
+}
+
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x67452301;
+    let mut h1: u32 = 0xEFCDAB89;
+    let mut h2: u32 = 0x98BADCFE;
+    let mut h3: u32 = 0x10325476;
+    let mut h4: u32 = 0xC3D2E1F0;
+
+    let bit_len = (data.len() as u64) * 8;
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    for (i, h) in [h0, h1, h2, h3, h4].into_iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&h.to_be_bytes());
+    }
+    out
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc6455_websocket_accept_vector() {
+        let key = "dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+        assert_eq!(
+            base64_encode(&sha1_digest(key.as_bytes())),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
 }

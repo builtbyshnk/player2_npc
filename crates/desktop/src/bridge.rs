@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
+use tungstenite::Message as WsMessage;
+use tungstenite::stream::MaybeTlsStream;
 
 #[derive(Clone, Default)]
 pub struct State {
@@ -137,6 +139,30 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolves_tunnel_and_websocket_addresses() {
+        assert_eq!(
+            normalize_server_addr("https://npc-yrn.radcolor.dev"),
+            "wss://npc-yrn.radcolor.dev"
+        );
+        assert_eq!(
+            normalize_server_addr("wss://npc-yrn.radcolor.dev"),
+            "wss://npc-yrn.radcolor.dev"
+        );
+        assert_eq!(
+            normalize_server_addr("play.example.com"),
+            "play.example.com:25575"
+        );
+        let survival = resolve_bridge_targets("lr-shares.tun.ply.gg");
+        assert_eq!(survival.len(), 1);
+        assert!(matches!(
+            &survival[0],
+            BridgeTarget::WebSocket(url) if url == "wss://npc-yrn.radcolor.dev"
+        ));
+        let direct_survival = resolve_bridge_targets("katy-yrn-mcs.radcolor.dev");
+        assert_eq!(direct_survival.len(), 2);
     }
 
     #[test]
@@ -480,6 +506,22 @@ pub fn normalize_server_addr(input: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("wss://") || lower.starts_with("ws://") {
+        return trimmed.to_owned();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))
+    {
+        return format!("wss://{rest}");
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+    {
+        return format!("ws://{rest}");
+    }
     if trimmed.starts_with('[') {
         if trimmed.contains("]:") {
             trimmed.to_owned()
@@ -493,6 +535,234 @@ pub fn normalize_server_addr(input: &str) -> String {
     }
 }
 
+enum BridgeTarget {
+    Tcp(String),
+    WebSocket(String),
+}
+
+fn resolve_bridge_targets(input: &str) -> Vec<BridgeTarget> {
+    let normalized = normalize_server_addr(input);
+    let lower = normalized.to_ascii_lowercase();
+    if lower.starts_with("ws://") || lower.starts_with("wss://") {
+        return vec![BridgeTarget::WebSocket(normalized)];
+    }
+    let host_only = input.trim().trim_end_matches('.').to_ascii_lowercase();
+    match host_only.as_str() {
+        "lr-shares.tun.ply.gg" => {
+            vec![BridgeTarget::WebSocket("wss://npc-yrn.radcolor.dev".into())]
+        }
+        "rails-tomatoes.tun.ply.gg" => {
+            vec![BridgeTarget::WebSocket("wss://npc-ynw.radcolor.dev".into())]
+        }
+        "npc-yrn.radcolor.dev" => {
+            vec![BridgeTarget::WebSocket("wss://npc-yrn.radcolor.dev".into())]
+        }
+        "npc-ynw.radcolor.dev" => {
+            vec![BridgeTarget::WebSocket("wss://npc-ynw.radcolor.dev".into())]
+        }
+        "katy-yrn-mcs.radcolor.dev" => vec![
+            BridgeTarget::Tcp("katy-yrn-mcs.radcolor.dev:25576".into()),
+            BridgeTarget::WebSocket("wss://npc-yrn.radcolor.dev".into()),
+        ],
+        "katy-ynw-mcs.radcolor.dev" => vec![
+            BridgeTarget::Tcp(format!(
+                "katy-ynw-mcs.radcolor.dev:{DEFAULT_SERVER_BRIDGE_PORT}"
+            )),
+            BridgeTarget::WebSocket("wss://npc-ynw.radcolor.dev".into()),
+        ],
+        _ => vec![BridgeTarget::Tcp(normalized)],
+    }
+}
+
+enum BridgeConn {
+    Tcp {
+        writer: TcpStream,
+        receive: mpsc::Receiver<ServerMessage>,
+    },
+    Ws(Box<tungstenite::WebSocket<MaybeTlsStream<TcpStream>>>),
+}
+
+impl BridgeConn {
+    fn connect(target: &BridgeTarget, timeout: Duration) -> Result<Self, String> {
+        match target {
+            BridgeTarget::Tcp(normalized) => {
+                let mut addrs = normalized
+                    .to_socket_addrs()
+                    .map_err(|_| format!("Could not resolve server address: {normalized}"))?;
+                let sock_addr = addrs
+                    .next()
+                    .ok_or_else(|| format!("Could not resolve server address: {normalized}"))?;
+                let stream = TcpStream::connect_timeout(&sock_addr, timeout).map_err(|_| {
+                    format!(
+                        "Could not connect to {normalized}. Make sure the server is running and port {DEFAULT_SERVER_BRIDGE_PORT} is open."
+                    )
+                })?;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(6)));
+                let reader = stream
+                    .try_clone()
+                    .map_err(|e| format!("Could not clone TCP stream: {e}"))?;
+                let (incoming, receive) = mpsc::sync_channel(12);
+                thread::spawn(move || {
+                    let mut reader = reader;
+                    while let Ok(message) = read_frame::<_, ServerMessage>(&mut reader) {
+                        if incoming.send(message).is_err() {
+                            break;
+                        }
+                    }
+                });
+                Ok(Self::Tcp {
+                    writer: stream,
+                    receive,
+                })
+            }
+            BridgeTarget::WebSocket(url) => {
+                let (mut ws, _) = tungstenite::connect(url.as_str())
+                    .map_err(|err| format!("Could not connect to tunnel {url}: {err}"))?;
+                set_ws_timeouts(&mut ws, Some(Duration::from_secs(6)));
+                Ok(Self::Ws(Box::new(ws)))
+            }
+        }
+    }
+
+    fn enter_loop_mode(&mut self) {
+        match self {
+            Self::Tcp { writer, .. } => {
+                let _ = writer.set_read_timeout(None);
+            }
+            Self::Ws(ws) => {
+                set_ws_timeouts(ws, Some(Duration::from_millis(20)));
+            }
+        }
+    }
+
+    fn send(&mut self, msg: &ClientMessage) -> io::Result<()> {
+        match self {
+            Self::Tcp { writer, .. } => write_frame(writer, msg),
+            Self::Ws(ws) => {
+                let json = serde_json::to_string(msg)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                ws.send(WsMessage::Text(json.into())).map_err(ws_err_to_io)
+            }
+        }
+    }
+
+    fn recv_handshake(&mut self) -> io::Result<ServerMessage> {
+        match self {
+            Self::Tcp { receive, .. } => receive
+                .recv_timeout(Duration::from_secs(6))
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "handshake timed out")),
+            Self::Ws(ws) => loop {
+                match ws.read() {
+                    Ok(WsMessage::Text(text)) => {
+                        return serde_json::from_str(&text)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+                    }
+                    Ok(WsMessage::Binary(bytes)) => {
+                        return serde_json::from_slice(&bytes)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+                    }
+                    Ok(WsMessage::Ping(data)) => {
+                        let _ = ws.send(WsMessage::Pong(data));
+                    }
+                    Ok(WsMessage::Pong(_)) => {}
+                    Ok(WsMessage::Close(_)) => {
+                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "closed"));
+                    }
+                    Ok(WsMessage::Frame(_)) => {}
+                    Err(err) => return Err(ws_err_to_io(err)),
+                }
+            },
+        }
+    }
+
+    fn poll_next(&mut self) -> io::Result<Option<ServerMessage>> {
+        match self {
+            Self::Tcp { receive, .. } => match receive.recv_timeout(Duration::from_millis(20)) {
+                Ok(msg) => Ok(Some(msg)),
+                Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    Err(io::Error::new(io::ErrorKind::UnexpectedEof, "disconnected"))
+                }
+            },
+            Self::Ws(ws) => loop {
+                match ws.read() {
+                    Ok(WsMessage::Text(text)) => {
+                        let msg = serde_json::from_str(&text)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                        return Ok(Some(msg));
+                    }
+                    Ok(WsMessage::Binary(bytes)) => {
+                        let msg = serde_json::from_slice(&bytes)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                        return Ok(Some(msg));
+                    }
+                    Ok(WsMessage::Ping(data)) => {
+                        let _ = ws.send(WsMessage::Pong(data));
+                    }
+                    Ok(WsMessage::Pong(_)) | Ok(WsMessage::Frame(_)) => {}
+                    Ok(WsMessage::Close(_)) => {
+                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "closed"));
+                    }
+                    Err(tungstenite::Error::Io(ref e))
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(err) => return Err(ws_err_to_io(err)),
+                }
+            },
+        }
+    }
+
+    fn try_recv_now(&mut self) -> Option<ServerMessage> {
+        match self {
+            Self::Tcp { receive, .. } => receive.try_recv().ok(),
+            Self::Ws(_) => None,
+        }
+    }
+
+    fn shutdown(&mut self) {
+        match self {
+            Self::Tcp { writer, .. } => {
+                let _ = writer.shutdown(Shutdown::Both);
+            }
+            Self::Ws(ws) => {
+                let _ = ws.close(None);
+            }
+        }
+    }
+}
+
+fn set_ws_timeouts(
+    ws: &mut tungstenite::WebSocket<MaybeTlsStream<TcpStream>>,
+    read_timeout: Option<Duration>,
+) {
+    match ws.get_mut() {
+        MaybeTlsStream::Plain(stream) => {
+            let _ = stream.set_read_timeout(read_timeout);
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(6)));
+        }
+        MaybeTlsStream::Rustls(tls) => {
+            let _ = tls.get_mut().set_read_timeout(read_timeout);
+            let _ = tls
+                .get_mut()
+                .set_write_timeout(Some(Duration::from_secs(6)));
+        }
+        _ => {}
+    }
+}
+
+fn ws_err_to_io(err: tungstenite::Error) -> io::Error {
+    match err {
+        tungstenite::Error::Io(e) => e,
+        other => io::Error::other(other.to_string()),
+    }
+}
+
 pub fn connect_to_server(
     addr: String,
     auth: ServerAuth,
@@ -500,30 +770,30 @@ pub fn connect_to_server(
     voice_rx: mpsc::Receiver<VoiceCommand>,
     events_tx: mpsc::Sender<ServerEvent>,
 ) {
-    let normalized = normalize_server_addr(&addr);
-    let Ok(mut addrs) = normalized.to_socket_addrs() else {
-        let _ = events_tx.send(ServerEvent::Disconnected(format!(
-            "Could not resolve server address: {normalized}"
-        )));
-        return;
+    let targets = resolve_bridge_targets(&addr);
+    let mut conn = None;
+    let mut last_err = format!("Could not connect to {addr}.");
+    let timeout = if targets.len() > 1 {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(6)
     };
-    let Some(sock_addr) = addrs.next() else {
-        let _ = events_tx.send(ServerEvent::Disconnected(format!(
-            "Could not resolve server address: {normalized}"
-        )));
-        return;
-    };
-    let mut writer = match TcpStream::connect_timeout(&sock_addr, Duration::from_secs(6)) {
-        Ok(stream) => stream,
-        Err(_) => {
-            let _ = events_tx.send(ServerEvent::Disconnected(format!(
-                "Could not connect to {normalized}. Make sure the server is running and port {DEFAULT_SERVER_BRIDGE_PORT} is open."
-            )));
-            return;
+    for target in &targets {
+        match BridgeConn::connect(target, timeout) {
+            Ok(connected) => {
+                conn = Some(connected);
+                break;
+            }
+            Err(err) => {
+                last_err = err;
+            }
         }
+    }
+    let Some(mut conn) = conn else {
+        let _ = events_tx.send(ServerEvent::Disconnected(last_err));
+        return;
     };
-    let _ = writer.set_read_timeout(Some(Duration::from_secs(6)));
-    let _ = writer.set_write_timeout(Some(Duration::from_secs(6)));
+
     let hello = match auth {
         ServerAuth::Player(player) => ClientMessage::AuthPlayer {
             version: VERSION,
@@ -538,13 +808,13 @@ pub fn connect_to_server(
             token,
         },
     };
-    if write_frame(&mut writer, &hello).is_err() {
+    if conn.send(&hello).is_err() {
         let _ = events_tx.send(ServerEvent::Disconnected(
             "Failed to send handshake to server.".into(),
         ));
         return;
     }
-    let reply = match read_frame::<_, ServerMessage>(&mut writer) {
+    let reply = match conn.recv_handshake() {
         Ok(reply) => reply,
         Err(_) => {
             let _ = events_tx.send(ServerEvent::Disconnected(
@@ -572,10 +842,10 @@ pub fn connect_to_server(
         }
     }
 
-    let _ = writer.set_read_timeout(None);
+    conn.enter_loop_mode();
     shared.lock().unwrap().connected += 1;
-    let outcome = serve_server(&mut writer, &shared, &voice_rx);
-    let _ = writer.shutdown(Shutdown::Both);
+    let outcome = serve_server(&mut conn, &shared, &voice_rx);
+    conn.shutdown();
     {
         let mut s = shared.lock().unwrap();
         s.connected = s.connected.saturating_sub(1);
@@ -588,19 +858,10 @@ pub fn connect_to_server(
 }
 
 fn serve_server(
-    writer: &mut TcpStream,
+    conn: &mut BridgeConn,
     shared: &Shared,
     voice_rx: &mpsc::Receiver<VoiceCommand>,
 ) -> io::Result<()> {
-    let mut reader = writer.try_clone()?;
-    let (incoming, receive) = mpsc::sync_channel(12);
-    thread::spawn(move || {
-        while let Ok(message) = read_frame::<_, ServerMessage>(&mut reader) {
-            if incoming.send(message).is_err() {
-                break;
-            }
-        }
-    });
     let (results, jobs) = mpsc::channel();
     let mut generation = None;
     let mut job_epoch = 0u64;
@@ -618,13 +879,10 @@ fn serve_server(
             pending = None;
             transcribing = false;
             job_epoch = job_epoch.wrapping_add(1);
-            write_frame(
-                writer,
-                &ClientMessage::SetName {
-                    name: state.settings.companion_name.clone(),
-                },
-            )?;
-            write_frame(writer, &ClientMessage::Ready { ready: state.ready })?;
+            conn.send(&ClientMessage::SetName {
+                name: state.settings.companion_name.clone(),
+            })?;
+            conn.send(&ClientMessage::Ready { ready: state.ready })?;
         }
 
         if state.settings.voice && state.ready {
@@ -684,10 +942,10 @@ fn serve_server(
             }
         }
 
-        match receive.recv_timeout(Duration::from_millis(20)) {
-            Ok(event) => {
+        match conn.poll_next() {
+            Ok(Some(event)) => {
                 let mut events = vec![event];
-                while let Ok(more) = receive.try_recv() {
+                while let Some(more) = conn.try_recv_now() {
                     events.push(more);
                 }
                 for msg in events {
@@ -695,7 +953,7 @@ fn serve_server(
                         ServerMessage::Prompt(prompt) => {
                             let request = prompt.request;
                             if !state.ready || pending.is_some() {
-                                write_frame(writer, &ClientMessage::Failed { request })?;
+                                conn.send(&ClientMessage::Failed { request })?;
                                 continue;
                             }
                             let results = results.clone();
@@ -736,8 +994,9 @@ fn serve_server(
                     }
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Ok(None) => {}
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(err) => return Err(err),
         }
 
         if recording
@@ -776,7 +1035,7 @@ fn serve_server(
                 shared.lock().unwrap().activity = text;
             }
             if let Some(reply) = reply {
-                write_frame(writer, &reply)?;
+                conn.send(&reply)?;
             }
         }
     }
