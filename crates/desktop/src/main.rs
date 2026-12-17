@@ -290,7 +290,9 @@ impl Panel {
             }),
             server_addr: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Server address (e.g. play.example.com or 127.0.0.1)")
+                    .placeholder(
+                        "Server address (e.g. lr-shares.tun.ply.gg or wss://npc-yrn.radcolor.dev)",
+                    )
                     .default_value(settings.server_addr.clone())
             }),
             link_code: cx.new(|cx| {
@@ -1101,6 +1103,44 @@ impl Panel {
                                             cx.notify();
                                         },
                                     )),
+                                )
+                                .children(
+                                    [
+                                        (
+                                            "YRN Survival (lr-shares.tun.ply.gg)",
+                                            "lr-shares.tun.ply.gg",
+                                        ),
+                                        (
+                                            "YNW Creative (rails-tomatoes.tun.ply.gg)",
+                                            "rails-tomatoes.tun.ply.gg",
+                                        ),
+                                    ]
+                                    .into_iter()
+                                    .filter(|(_, addr)| {
+                                        !self
+                                            .detected_servers
+                                            .iter()
+                                            .any(|srv| srv.address.eq_ignore_ascii_case(addr))
+                                    })
+                                    .enumerate()
+                                    .map(
+                                        |(idx, (label, addr))| {
+                                            let addr_owned = addr.to_owned();
+                                            let selected = current_addr.eq_ignore_ascii_case(addr);
+                                            button(("preset-srv", idx), label, selected).on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.server_addr.update(cx, |input, cx| {
+                                                        input.set_value(
+                                                            addr_owned.clone(),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    });
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        },
+                                    ),
                                 )
                                 .children(self.detected_servers.iter().enumerate().map(
                                     |(idx, srv)| {
