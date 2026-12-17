@@ -222,6 +222,7 @@ mod tests {
                     text: "stay here".into(),
                     aimed_mob: None,
                     nearby_mobs: vec![],
+                    context: None,
                 }),
             },
         )

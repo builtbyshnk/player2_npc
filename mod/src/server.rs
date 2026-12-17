@@ -1,4 +1,6 @@
-use crate::protocol::{ClientMessage, Intent, MAX_PROMPT, Prompt, ServerMessage, valid_text};
+use crate::protocol::{
+    ClientMessage, GameContext, Intent, MAX_PROMPT, Prompt, ServerMessage, valid_text,
+};
 use crate::{KIND, NAMESPACE, send};
 use mod_api::*;
 use std::collections::HashMap;
@@ -588,6 +590,86 @@ fn collect_dropped_items(host: &mut dyn ServerHost, player: PlayerRef, body: Bod
     }
 }
 
+fn game_context(host: &mut dyn ServerHost, player: PlayerRef, current: Body) -> GameContext {
+    let owner = player.uuid();
+    let companion_name = STATE
+        .lock()
+        .unwrap()
+        .players
+        .get(&owner)
+        .and_then(|session| session.name.clone())
+        .unwrap_or_else(|| "Companion".into());
+    let player_name = player.name(host).unwrap_or_else(|| "Player".into());
+    let dimension = match host
+        .levels()
+        .list_levels()
+        .iter()
+        .position(|&level| level == current.level)
+    {
+        Some(0) => "minecraft:overworld".to_string(),
+        Some(1) => "minecraft:the_nether".to_string(),
+        Some(2) => "minecraft:the_end".to_string(),
+        _ => "unknown".to_string(),
+    };
+    let to_block_pos = |pos: [f64; 3]| [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
+    let player_pos = player.entity().position(host).map(to_block_pos);
+    let companion_pos = current.entity.position(host).map(to_block_pos);
+    let biome = player_pos.and_then(|pos| current.level.biome_at(host, pos));
+    let weather = match current.level.weather(host) {
+        Some((_, thunder)) if thunder > 0.2 => "thunderstorm".to_string(),
+        Some((rain, _)) if rain > 0.2 => "rain".to_string(),
+        _ => "clear".to_string(),
+    };
+    let time_of_day = current.level.day_time(host).map(|ticks| {
+        let day = ticks.div_euclid(24_000);
+        let phase_tick = ticks.rem_euclid(24_000);
+        let phase = match phase_tick {
+            0..=2_000 => "morning",
+            2_001..=9_000 => "day",
+            9_001..=12_500 => "afternoon",
+            12_501..=13_800 => "sunset",
+            13_801..=22_000 => "night",
+            _ => "dawn",
+        };
+        format!("{phase} (tick {phase_tick}, day {day})")
+    });
+    let online_players = host
+        .players()
+        .server_players()
+        .into_iter()
+        .filter_map(|p| p.name(host))
+        .collect();
+    let items = inventory(owner);
+    let mut totals = std::collections::BTreeMap::<String, u32>::new();
+    for slot in 0..SLOTS {
+        if let Some(resource) = items.resource(host, slot) {
+            let name = resource
+                .item()
+                .id(host)
+                .trim_start_matches("minecraft:")
+                .replace('_', " ");
+            *totals.entry(name).or_default() += items.amount(host, slot);
+        }
+    }
+    let companion_inventory = totals
+        .into_iter()
+        .map(|(name, count)| format!("{count} {name}"))
+        .collect();
+
+    GameContext {
+        companion_name,
+        player_name,
+        dimension,
+        biome,
+        player_pos,
+        companion_pos,
+        weather,
+        time_of_day,
+        online_players,
+        companion_inventory,
+    }
+}
+
 fn begin(host: &mut dyn ServerHost, player: PlayerRef, text: String) -> Result<(), &'static str> {
     if !valid_text(&text, MAX_PROMPT) {
         return Err("Enter a short, single-line message.");
@@ -613,6 +695,7 @@ fn begin(host: &mut dyn ServerHost, player: PlayerRef, text: String) -> Result<(
         request
     };
     let (aimed, targets) = targets(host, player, current.level);
+    let context = game_context(host, player, current);
     let message = ServerMessage::Prompt(Prompt {
         request,
         text,
@@ -625,6 +708,7 @@ fn begin(host: &mut dyn ServerHost, player: PlayerRef, text: String) -> Result<(
             .take(48)
             .map(|target| target.kind.clone())
             .collect(),
+        context: Some(context),
     });
     if !send(host, player, &message) {
         return Err("Could not reach the Player 2 NPC client mod.");
@@ -1009,6 +1093,51 @@ fn apply(
         Intent::Defend {} => {
             set_order(host, owner, Order::Defend);
             "I will defend you from nearby hostile mobs.".into()
+        }
+        Intent::SetWeather { weather } => {
+            let ok = match weather.as_str() {
+                "clear" => {
+                    let a = current.level.set_weather(host, 12000, 0, false, false);
+                    let b = current.level.set_weather_levels(host, 0.0, 0.0);
+                    a || b
+                }
+                "rain" => {
+                    let a = current.level.set_weather(host, 0, 12000, true, false);
+                    let b = current.level.set_weather_levels(host, 1.0, 0.0);
+                    a || b
+                }
+                "thunder" => {
+                    let a = current.level.set_weather(host, 0, 12000, true, true);
+                    let b = current.level.set_weather_levels(host, 1.0, 1.0);
+                    a || b
+                }
+                _ => false,
+            };
+            if ok {
+                match weather.as_str() {
+                    "clear" => "Cleared the weather.".into(),
+                    "rain" => "Started rain.".into(),
+                    "thunder" => "Started a thunderstorm.".into(),
+                    _ => "Updated the weather.".into(),
+                }
+            } else {
+                "Could not change the weather right now.".into()
+            }
+        }
+        Intent::SetTime { time } => {
+            let cmd = match time.as_str() {
+                "day" => "time set day",
+                "noon" => "time set noon",
+                "sunset" => "time set sunset",
+                "night" => "time set night",
+                "midnight" => "time set midnight",
+                _ => "",
+            };
+            if !cmd.is_empty() && host.commands().run_command(cmd) {
+                format!("Set time to {time}.")
+            } else {
+                "Could not change the time right now.".into()
+            }
         }
         Intent::Transfer { item, count } => {
             if !near(host, player, current.entity, 8.0) {

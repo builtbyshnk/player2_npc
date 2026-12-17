@@ -3,7 +3,7 @@ use std::env;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 pub const DEFAULT_SERVER_BRIDGE_PORT: u16 = 25575;
 pub const MAX_FRAME: usize = 16 * 1024;
 pub const MAX_PROMPT: usize = 512;
@@ -22,6 +22,8 @@ pub enum Intent {
     Defend {},
     Attack { mob: String },
     Transfer { item: String, count: u16 },
+    SetWeather { weather: String },
+    SetTime { time: String },
 }
 
 impl Intent {
@@ -30,6 +32,15 @@ impl Intent {
             Self::Chat { text } => valid_text(text, MAX_REPLY),
             Self::Attack { mob } => mob.is_empty() || resource_id(mob),
             Self::Transfer { item, count } => resource_id(item) && (1..=MAX_COUNT).contains(count),
+            Self::SetWeather { weather } => {
+                matches!(weather.as_str(), "clear" | "rain" | "thunder")
+            }
+            Self::SetTime { time } => {
+                matches!(
+                    time.as_str(),
+                    "day" | "noon" | "sunset" | "night" | "midnight"
+                )
+            }
             Self::Follow {}
             | Self::Stay {}
             | Self::Stop {}
@@ -57,6 +68,21 @@ fn resource_id(value: &str) -> bool {
         && path.bytes().all(|byte| valid_byte(byte) || byte == b'/')
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GameContext {
+    pub companion_name: String,
+    pub player_name: String,
+    pub dimension: String,
+    pub biome: Option<String>,
+    pub player_pos: Option<[i32; 3]>,
+    pub companion_pos: Option<[i32; 3]>,
+    pub weather: String,
+    pub time_of_day: Option<String>,
+    pub online_players: Vec<String>,
+    pub companion_inventory: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prompt {
@@ -64,6 +90,8 @@ pub struct Prompt {
     pub text: String,
     pub aimed_mob: Option<String>,
     pub nearby_mobs: Vec<String>,
+    #[serde(default)]
+    pub context: Option<GameContext>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,6 +266,7 @@ mod tests {
                 text: "follow me".into(),
                 aimed_mob: None,
                 nearby_mobs: vec![],
+                context: None,
             }),
         };
         let mut bytes = Vec::new();

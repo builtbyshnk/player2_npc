@@ -5,7 +5,7 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
-version = "0.2.1"
+version = "0.3.0"
 license = "GPL-3.0-only"
 repository = "https://github.com/builtbyshnk/player2_npc"
 

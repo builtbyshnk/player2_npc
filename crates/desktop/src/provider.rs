@@ -23,10 +23,14 @@ pub const OLLAMA_PRESETS: &[(&str, &str)] = &[
 const SYSTEM: &str = "You are the player's friendly game companion. \
 The permitted action objects are {\"action\":\"chat\",\"text\":\"short reply\"}, {\"action\":\"follow\"}, \
 {\"action\":\"stay\"}, {\"action\":\"stop\"}, {\"action\":\"inventory\"}, {\"action\":\"give_all\"}, {\"action\":\"defend\"}, {\"action\":\"attack\",\"mob\":\"minecraft:zombie\"}, \
-and {\"action\":\"transfer\",\"item\":\"minecraft:cobblestone\",\"count\":10}. \
+{\"action\":\"transfer\",\"item\":\"minecraft:cobblestone\",\"count\":10}, {\"action\":\"set_weather\",\"weather\":\"clear\"}, \
+and {\"action\":\"set_time\",\"time\":\"day\"}. \
+Use set_weather with \"clear\" when asked to clear weather, stop rain, or make it sunny (\"rain\" or \"thunder\" for rain/storms). \
+Use set_time with \"day\", \"noon\", \"sunset\", \"night\", or \"midnight\" when asked to change the time of day. \
 Use inventory when asked what you carry, and give_all when asked to give everything you carry. Use defend when asked to protect the player or fight alongside them. For attack without a specified species use an empty mob string. Transfer means giving the requested items to the owner. \
 A polite request like “Can you give me 10 cobblestone?” is a transfer request. Preserve the requested item and count. \
-The engine will report results. Do not say an action succeeded. For questions, ambiguity, and unsupported actions use chat. \
+Use the provided context (online_players, weather, time_of_day, dimension, biome, player_pos, companion_pos, companion_inventory, player_name) to answer questions accurately in chat, such as how many players are online, who is online, current weather, time, biome, or coordinates. \
+The engine will report action results. Do not say an action succeeded before it runs. For questions, ambiguity, and unsupported actions use chat. \
 Use lowercase full resource ids, short single-line text, and no extra fields.";
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -105,7 +109,28 @@ impl Provider {
         if !valid_text(&prompt.text, MAX_PROMPT) {
             return Err("The message is empty or too long".into());
         }
-        let input = json!({"message": prompt.text, "aimed_mob": prompt.aimed_mob, "nearby_mobs": prompt.nearby_mobs});
+        let companion_name = prompt
+            .context
+            .as_ref()
+            .map(|ctx| ctx.companion_name.as_str())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| {
+                let configured = settings.companion_name.trim();
+                if configured.is_empty() {
+                    "Companion"
+                } else {
+                    configured
+                }
+            });
+        let identity = format!(
+            "Your name is {companion_name}. When asked your name or who you are, always answer with your name ({companion_name}); never call yourself \"Companion\" unless your name is actually Companion."
+        );
+        let input = json!({
+            "message": prompt.text,
+            "aimed_mob": prompt.aimed_mob,
+            "nearby_mobs": prompt.nearby_mobs,
+            "context": prompt.context,
+        });
         let strict_groq = settings.backend == Backend::Groq
             && matches!(
                 settings.groq_model.as_str(),
@@ -117,12 +142,12 @@ impl Provider {
             "Return exactly one of these action objects as the entire JSON reply."
         };
         let guidance = if settings.backend == Backend::Ollama {
-            " Classify the player request. Use transfer for requests to give, hand, or bring items, even while following; use follow only when explicitly asked to follow. Do not assume inventory. Examples: give me 10 grass -> {\"action\":\"transfer\",\"item\":\"minecraft:grass_block\",\"count\":10}; give me 5 torches -> {\"action\":\"transfer\",\"item\":\"minecraft:torch\",\"count\":5}; follow me -> {\"action\":\"follow\"}; stay -> {\"action\":\"stay\"}."
+            " Classify the player request. Use transfer for requests to give, hand, or bring items, even while following; use follow only when explicitly asked to follow. Do not assume inventory. Examples: give me 10 grass -> {\"action\":\"transfer\",\"item\":\"minecraft:grass_block\",\"count\":10}; stop rain / make it sunny -> {\"action\":\"set_weather\",\"weather\":\"clear\"}; set time to day -> {\"action\":\"set_time\",\"time\":\"day\"}; follow me -> {\"action\":\"follow\"}; stay -> {\"action\":\"stay\"}."
         } else {
             ""
         };
         let messages = json!([
-            {"role":"system","content": format!("{SYSTEM} {format}{guidance}")},
+            {"role":"system","content": format!("{SYSTEM} {identity} {format}{guidance}")},
             {"role":"user","content": input.to_string()}
         ]);
         let (request, pointer) = match settings.backend {
@@ -277,9 +302,11 @@ fn ollama_intent_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["chat", "follow", "stay", "stop", "inventory", "give_all", "defend", "attack", "transfer"]},
+            "action": {"type": "string", "enum": ["chat", "follow", "stay", "stop", "inventory", "give_all", "defend", "attack", "transfer", "set_weather", "set_time"]},
             "text": {"type": "string"}, "mob": {"type": "string"},
-            "item": {"type": "string"}, "count": {"type": "integer"}
+            "item": {"type": "string"}, "count": {"type": "integer"},
+            "weather": {"type": "string", "enum": ["clear", "rain", "thunder"]},
+            "time": {"type": "string", "enum": ["day", "noon", "sunset", "night", "midnight"]}
         },
         "required": ["action"], "additionalProperties": false
     })
@@ -298,6 +325,14 @@ fn intent_schema() -> Value {
         (
             "transfer",
             json!({"item": {"type": "string"}, "count": {"type": "integer"}}),
+        ),
+        (
+            "set_weather",
+            json!({"weather": {"type": "string", "enum": ["clear", "rain", "thunder"]}}),
+        ),
+        (
+            "set_time",
+            json!({"time": {"type": "string", "enum": ["day", "noon", "sunset", "night", "midnight"]}}),
         ),
     ];
     let variants: Vec<_> = variants
@@ -411,5 +446,24 @@ mod tests {
         ] {
             assert_eq!(decode_intent(&body, pointer, strict), Ok(expected.clone()));
         }
+    }
+
+    #[test]
+    fn weather_and_time_actions_decode() {
+        let weather = json!({"intent": {"action": "set_weather", "weather": "clear"}}).to_string();
+        let weather_reply = json!({"choices": [{"message": {"content": weather}}]});
+        assert_eq!(
+            decode_intent(&weather_reply, "/choices/0/message/content", true),
+            Ok(Intent::SetWeather {
+                weather: "clear".into()
+            })
+        );
+
+        let time = json!({"action": "set_time", "time": "day"}).to_string();
+        let time_reply = json!({"message": {"content": time}});
+        assert_eq!(
+            decode_intent(&time_reply, "/message/content", false),
+            Ok(Intent::SetTime { time: "day".into() })
+        );
     }
 }
