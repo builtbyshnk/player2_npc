@@ -976,6 +976,9 @@ fn serve_server(
                 value: skin_value,
                 signature: skin_signature,
             })?;
+            conn.send(&ClientMessage::SetHugArms {
+                enabled: state.settings.hug_arms,
+            })?;
             conn.send(&ClientMessage::Ready { ready: state.ready })?;
         }
 

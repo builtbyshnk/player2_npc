@@ -124,6 +124,7 @@ struct Session {
     travel: Option<Order>,
     travel_retry: Option<Instant>,
     history: VecDeque<String>,
+    hug_arms: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -229,6 +230,10 @@ pub fn receive_uuid(uuid: u128, input: ClientMessage) {
                 session.skin = Some(skin);
                 session.appearance_dirty = true;
             }
+        }
+        ClientMessage::SetHugArms { enabled } => {
+            session.hug_arms = enabled;
+            player_bot::set_hug_arms(uuid, enabled);
         }
         ClientMessage::Transcript { text }
             if session.ready
@@ -339,6 +344,18 @@ pub fn command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>) ->
         }
         "stop" if player_bot::active(player.uuid()) => {
             outcome(host, player, player_bot::order(player.uuid(), false));
+            return Flow::Cancel;
+        }
+        "hug" => {
+            let next = !hug_arms_for(player.uuid());
+            set_hug_arms_for(player.uuid(), next);
+            player_bot::set_hug_arms(player.uuid(), next);
+            let msg = if next {
+                "Open-arms hug walk enabled."
+            } else {
+                "Open-arms hug walk disabled."
+            };
+            outcome(host, player, msg.into());
             return Flow::Cancel;
         }
         "inventory" if player_bot::active(player.uuid()) => {
@@ -700,6 +717,25 @@ fn reference_block_pos(
     ])
 }
 
+pub(crate) fn hug_arms_for(owner: u128) -> bool {
+    STATE
+        .lock()
+        .unwrap()
+        .players
+        .get(&owner)
+        .is_some_and(|s| s.hug_arms)
+}
+
+pub(crate) fn set_hug_arms_for(owner: u128, enabled: bool) {
+    STATE
+        .lock()
+        .unwrap()
+        .players
+        .entry(owner)
+        .or_default()
+        .hug_arms = enabled;
+}
+
 fn handle_memory_intent(
     host: &mut dyn ServerHost,
     player: PlayerRef,
@@ -893,6 +929,8 @@ fn notable_block(id: &str) -> bool {
     short.ends_with("_log")
         || short.ends_with("_ore")
         || short.ends_with("_bed")
+        || short.ends_with("_door")
+        || short.ends_with("_planks")
         || matches!(
             short,
             "crafting_table"
@@ -908,7 +946,10 @@ fn notable_block(id: &str) -> bool {
                 | "carrots"
                 | "potatoes"
                 | "sugar_cane"
+                | "farmland"
                 | "torch"
+                | "glass"
+                | "cobblestone"
                 | "anvil"
                 | "enchanting_table"
         )
@@ -1065,6 +1106,11 @@ fn build_game_context(
         nearby_entities = summarize_item_counts(counts.into_iter(), 20);
     }
 
+    let (active_goal, active_modes) = if bot_player.is_some() {
+        player_bot::active_goal_and_modes(owner)
+    } else {
+        (None, Vec::new())
+    };
     GameContext {
         companion_name,
         player_name: player_name.clone(),
@@ -1088,6 +1134,8 @@ fn build_game_context(
         saved_places,
         memories,
         recent_history,
+        active_goal,
+        active_modes,
     }
 }
 
@@ -1124,19 +1172,56 @@ fn begin(host: &mut dyn ServerHost, player: PlayerRef, text: String) -> Result<(
         let mut state = STATE.lock().unwrap();
         push_history(&mut state, player.uuid(), &speaker, &text);
     }
-    let network = player_bot::active(player.uuid());
+    let owner = player.uuid();
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(note) = trimmed.strip_prefix("remember ") {
+        let reply = handle_memory_intent(host, player, owner, "remember", note);
+        outcome(host, player, reply);
+        return Ok(());
+    }
+    if let Some(place) = trimmed.strip_prefix("save place ") {
+        let reply = handle_memory_intent(host, player, owner, "save_place", place);
+        outcome(host, player, reply);
+        return Ok(());
+    }
+    let network = player_bot::active(owner);
     if network {
-        if let Some(job) = crate::skills::Job::parse(&text) {
-            outcome(host, player, player_bot::request(player.uuid(), job?));
+        if let Some(place) = trimmed
+            .strip_prefix("go to place ")
+            .or_else(|| trimmed.strip_prefix("goto place "))
+        {
+            let reply = handle_memory_intent(host, player, owner, "go_to_place", place);
+            outcome(host, player, reply);
             return Ok(());
         }
-        match text.trim().to_ascii_lowercase().as_str() {
+        if lower == "modes" {
+            outcome(host, player, player_bot::modes_report(owner));
+            return Ok(());
+        }
+        if lower == "end goal" || lower == "clear goal" {
+            outcome(host, player, player_bot::set_goal(owner, None));
+            return Ok(());
+        }
+        if let Some(goal) = trimmed.strip_prefix("goal ") {
+            outcome(
+                host,
+                player,
+                player_bot::set_goal(owner, Some(goal.to_string())),
+            );
+            return Ok(());
+        }
+        if let Some(job) = crate::skills::Job::parse(&text) {
+            outcome(host, player, player_bot::request(owner, job?));
+            return Ok(());
+        }
+        match lower.as_str() {
             "follow" | "follow me" | "come" | "come here" => {
-                outcome(host, player, player_bot::order(player.uuid(), true));
+                outcome(host, player, player_bot::order(owner, true));
                 return Ok(());
             }
             "stay" | "stop" | "wait" | "stay here" => {
-                outcome(host, player, player_bot::order(player.uuid(), false));
+                outcome(host, player, player_bot::order(owner, false));
                 return Ok(());
             }
             _ => {}

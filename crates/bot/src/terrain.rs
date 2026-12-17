@@ -236,7 +236,7 @@ impl Terrain {
         if !matches!(head, Cell::Open | Cell::Water) {
             return false;
         }
-        (feet == Cell::Open && below == Cell::Solid)
+        (feet == Cell::Open && matches!(below, Cell::Solid | Cell::Water))
             || (feet == Cell::Water && matches!(below, Cell::Solid | Cell::Water))
     }
     pub fn edge(&self, [x, y, z]: Pos, [i, j, k]: Pos) -> bool {
@@ -368,6 +368,15 @@ mod tests {
         let drop_path = t2.path_to([3, 64, 3], [9, 62, 3], true);
         assert!(!drop_path.is_empty());
         assert!(drop_path.contains(&[9, 62, 3]));
+
+        // Swimming across water surface (Open at y=64 above Water at y=63)
+        let mut t3 = platform();
+        for x in 5..=8 {
+            t3.update([x, 63, 4], 3);
+            t3.update([x, 62, 4], 1);
+        }
+        assert!(t3.stand([6, 64, 4]));
+        assert!(!t3.path_to([3, 64, 4], [10, 64, 4], false).is_empty());
     }
 
     #[test]

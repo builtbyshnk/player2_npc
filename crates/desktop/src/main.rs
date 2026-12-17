@@ -816,6 +816,7 @@ impl Panel {
             saved.companion_skin = self.settings.companion_skin.clone();
             saved.companion_skin_value = self.settings.companion_skin_value.clone();
             saved.companion_skin_signature = self.settings.companion_skin_signature.clone();
+            saved.hug_arms = self.settings.hug_arms;
             if serde_json::to_vec_pretty(&saved)
                 .map_err(std::io::Error::other)
                 .and_then(|data| std::fs::write(path, data))
@@ -828,6 +829,7 @@ impl Panel {
                 live.settings.companion_skin_value = self.settings.companion_skin_value.clone();
                 live.settings.companion_skin_signature =
                     self.settings.companion_skin_signature.clone();
+                live.settings.hug_arms = self.settings.hug_arms;
                 live.generation = live.generation.wrapping_add(1);
                 self.status = "Companion saved and updated live.".into();
             } else {
@@ -2148,7 +2150,28 @@ impl Render for Panel {
                                                                         })),
                                                                 ),
                                                         )
-                                                        .child(div().text_xs().text_color(muted).child("Browse a 64x64 Minecraft skin PNG, load any player's skin, or click Save changes to update live.")),
+                                                        .child(div().text_xs().text_color(muted).child("Browse a 64x64 Minecraft skin PNG, load any player's skin, or click Save changes to update live."))
+                                                        .child(
+                                                            h_flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .pt_2()
+                                                                .child(
+                                                                    v_flex()
+                                                                        .gap_1()
+                                                                        .child(div().text_sm().child("Open-Arms Hug Walk"))
+                                                                        .child(div().text_xs().text_color(muted).child("Player bot runs with zombie-style open arms (keeps your skin). Also /companion hug.")),
+                                                                )
+                                                                .child(
+                                                                    Switch::new("hug-arms")
+                                                                        .checked(self.settings.hug_arms)
+                                                                        .on_click(cx.listener(|this, checked, _, cx| {
+                                                                            this.settings.hug_arms = *checked;
+                                                                            this.save_settings_to_disk();
+                                                                            cx.notify();
+                                                                        })),
+                                                                ),
+                                                        ),
                                                 )
                                                 .child(
                                                     Button::new("save-companion")

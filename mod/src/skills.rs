@@ -117,7 +117,18 @@ fn material(id: &str) -> Option<(f32, &str)> {
         "emerald_ore" | "deepslate_emerald_ore" => (3.0, "emerald"),
         "nether_quartz_ore" => (3.0, "quartz"),
         "nether_gold_ore" => (3.0, "gold_nugget"),
-        "obsidian" => (50.0, "obsidian"),
+        "obsidian" | "crying_obsidian" => (50.0, id),
+        "ancient_debris" => (30.0, id),
+        "glowstone" => (0.3, "glowstone_dust"),
+        "sea_lantern" => (0.3, "prismarine_crystals"),
+        "prismarine"
+        | "terracotta"
+        | "white_terracotta"
+        | "mossy_cobblestone"
+        | "cracked_stone_bricks" => (1.5, id),
+        "magma_block" | "soul_sand" | "soul_soil" => (0.5, id),
+        "oak_leaves" | "spruce_leaves" | "birch_leaves" | "jungle_leaves" | "acacia_leaves"
+        | "dark_oak_leaves" | "cherry_leaves" => (0.2, id),
         "oak_log" | "birch_log" | "spruce_log" | "jungle_log" | "acacia_log" | "dark_oak_log"
         | "cherry_log" | "mangrove_log" | "pale_oak_log" | "bamboo_block" | "crimson_stem"
         | "warped_stem" | "oak_planks" | "spruce_planks" | "birch_planks" | "jungle_planks"
@@ -140,6 +151,23 @@ fn item_id(raw: &str) -> String {
     )
 }
 
+fn resolve_craft_item(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let short = trimmed.trim_start_matches("minecraft:");
+    match short {
+        "planks" | "wood" | "wood_planks" => "minecraft:oak_planks".into(),
+        "pick" | "pickaxe" => "minecraft:wooden_pickaxe".into(),
+        "sword" => "minecraft:wooden_sword".into(),
+        "axe" => "minecraft:wooden_axe".into(),
+        "shovel" | "spade" => "minecraft:wooden_shovel".into(),
+        "hoe" => "minecraft:wooden_hoe".into(),
+        "bed" => "minecraft:white_bed".into(),
+        "door" => "minecraft:oak_door".into(),
+        "table" | "workbench" => "minecraft:crafting_table".into(),
+        _ => item_id(&trimmed),
+    }
+}
+
 fn clean_name(id: &str) -> String {
     id.trim_start_matches("minecraft:").replace('_', " ")
 }
@@ -147,13 +175,18 @@ fn clean_name(id: &str) -> String {
 fn new_mining(kind: &str, count: u32) -> Result<Job, &'static str> {
     let raw = kind.trim_start_matches("minecraft:");
     let resolved = match raw {
-        "wood" | "log" | "logs" | "tree" => "oak_log",
+        "wood" | "log" | "logs" | "tree" | "oak" => "oak_log",
         "cobble" => "cobblestone",
         "coal" => "coal_ore",
         "iron" => "iron_ore",
         "gold" => "gold_ore",
         "diamond" => "diamond_ore",
         "copper" => "copper_ore",
+        "redstone" => "redstone_ore",
+        "lapis" => "lapis_ore",
+        "emerald" => "emerald_ore",
+        "quartz" => "nether_quartz_ore",
+        "debris" => "ancient_debris",
         _ => raw,
     };
     let Some((hardness, drop)) = material(resolved) else {
@@ -166,6 +199,7 @@ fn new_mining(kind: &str, count: u32) -> Result<Job, &'static str> {
         count,
         done: 0,
         target: None,
+        last_pos: None,
         age: 0,
         breaking: None,
         collecting: false,
@@ -232,7 +266,7 @@ impl Job {
 
     pub fn craft(item: &str, count: u16) -> Self {
         Self::Craft {
-            item: item_id(item),
+            item: resolve_craft_item(item),
             count: count.clamp(1, 64),
             age: 0,
         }
@@ -430,6 +464,13 @@ impl Job {
         let words = text.split_whitespace().collect::<Vec<_>>();
         let amount = |n: &str, max: u32| n.parse::<u32>().ok().filter(|x| (1..=max).contains(x));
         Some(match words.as_slice() {
+            ["view", "chest"] | ["check", "chest"] => Ok(Self::view_chest()),
+            ["nearby", "blocks"] | ["blocks"] => Ok(Self::nearby_blocks()),
+            ["entities"] | ["nearby", "mobs"] | ["mobs"] => Ok(Self::entities()),
+            ["craftable"] => Ok(Self::craftable()),
+            ["move", "away"] | ["step", "back"] => Ok(Self::move_away(6)),
+            ["dig", "down"] => Ok(Self::dig_down(3)),
+            ["surface"] | ["go", "to", "surface"] => Ok(Self::go_to_surface()),
             ["collect", "drops"] | ["pick", "up", "items"] => Ok(Self::Drops {
                 start: None,
                 remaining: 100,
@@ -907,6 +948,7 @@ pub struct Mining {
     count: u32,
     done: u32,
     target: Option<Pos>,
+    last_pos: Option<Pos>,
     age: u16,
     breaking: Option<(u8, u16)>,
     collecting: bool,
@@ -966,6 +1008,33 @@ impl Mining {
         feet: [f64; 3],
         eye: [f64; 3],
     ) -> Option<Pos> {
+        // Mindcraft vein/tree continuity: check neighbors of the last broken block first.
+        if let Some([lx, ly, lz]) = self.last_pos {
+            let mut adj = vec![];
+            for dy in -1..=2 {
+                for dx in -2..=2 {
+                    for dz in -2..=2 {
+                        let p = [lx + dx, ly + dy, lz + dz];
+                        if squared_distance(feet, center(p)) <= 8.0 * 8.0
+                            && level.block_state(host, p).is_some_and(|s| {
+                                mining_block_matches(&self.block, &s.block().id(host))
+                            })
+                        {
+                            adj.push(p);
+                        }
+                    }
+                }
+            }
+            adj.sort_by_key(|&p| (squared_distance(feet, center(p)) * 100.) as u32);
+            if let Some(hit) = adj
+                .iter()
+                .copied()
+                .find(|&p| visible(host, level, eye, p).is_some())
+                .or_else(|| adj.into_iter().find(|&p| is_exposed(host, level, p)))
+            {
+                return Some(hit);
+            }
+        }
         let [x, y, z] = feet.map(|v| v.floor() as i32);
         let mut candidates = vec![];
         for dy in -2..=6 {
@@ -1040,6 +1109,7 @@ impl Mining {
                     return self.finish("Target changed.");
                 }
                 self.done += 1;
+                self.last_pos = Some(pos);
                 if creative {
                     if self.done >= self.count {
                         return Step::Done(format!(
@@ -1540,6 +1610,27 @@ impl Placing {
             .position(host)
             .or_else(|| owner.entity().position(host))
             .unwrap_or([0.0, 64.0, 0.0]);
+        if self.block.as_deref() == Some("minecraft:torch") && self.explicit_line == 1 {
+            let [fx, fy, fz] = base.map(|v| v.floor() as i32);
+            for (dx, dz) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let p = [
+                    fx + dx,
+                    ground_surface_y(host, level, fx + dx, fy, fz + dz),
+                    fz + dz,
+                ];
+                if level
+                    .block_state(host, p)
+                    .is_some_and(|s| replaceable_block(&s.block().id(host)))
+                    && level
+                        .block_state(host, [p[0], p[1] - 1, p[2]])
+                        .is_some_and(|s| !replaceable_block(&s.block().id(host)))
+                {
+                    self.anchor = Some(p);
+                    self.targets.push((p, BuildRole::Light, "minecraft:torch"));
+                    return;
+                }
+            }
+        }
         let ax = base[0].floor() as i32 + 3;
         let az = base[2].floor() as i32 + 3;
         let ay = ground_surface_y(host, level, ax, base[1].floor() as i32, az);
@@ -1856,7 +1947,7 @@ fn tick_craft(
     };
     let mut selected_recipe = find_craftable_recipe(host, bot, &recipes, item);
     if selected_recipe.is_none() {
-        // Mindcraft 2-step intermediate crafting (e.g. logs -> planks -> sticks) in 2x2 grid.
+        // Two-pass 2x2 intermediate crafting (e.g. logs -> planks -> more planks + sticks).
         const INTERMEDIATES: [&str; 6] = [
             "minecraft:oak_planks",
             "minecraft:birch_planks",
@@ -1865,14 +1956,19 @@ fn tick_craft(
             "minecraft:crafting_table",
             "minecraft:iron_ingot",
         ];
-        for intermediate in INTERMEDIATES {
-            if let Some(sub) = find_craftable_recipe(host, bot, &recipes, intermediate)
-                && !crafting_requires_table(&sub)
-            {
-                let _ = execute_craft_once(host, bot, &sub, 1);
+        for _pass in 0..2 {
+            for intermediate in INTERMEDIATES {
+                if let Some(sub) = find_craftable_recipe(host, bot, &recipes, intermediate)
+                    && !crafting_requires_table(&sub)
+                {
+                    let _ = execute_craft_once(host, bot, &sub, 1);
+                }
+            }
+            selected_recipe = find_craftable_recipe(host, bot, &recipes, item);
+            if selected_recipe.is_some() {
+                break;
             }
         }
-        selected_recipe = find_craftable_recipe(host, bot, &recipes, item);
     }
     let Some(recipe) = selected_recipe else {
         return Step::Done(format!(
@@ -1881,10 +1977,55 @@ fn tick_craft(
         ));
     };
     if crafting_requires_table(&recipe) {
-        let Some((table_pos, _)) = nearest_block(host, level, feet, 12, -2..=4, |id| {
+        let existing_table = nearest_block(host, level, feet, 12, -2..=4, |id| {
             id == "minecraft:crafting_table"
-        }) else {
-            return Step::Done("I need a crafting table nearby for that recipe.".into());
+        });
+        let Some((table_pos, _)) = existing_table else {
+            // Craft and place a crafting table automatically if we have or can make one.
+            let has_table_item = bot.inventory_slots(host).is_some_and(|s| {
+                s.iter()
+                    .any(|(idx, st)| *idx < 36 && st.item().id(host) == "minecraft:crafting_table")
+            });
+            if !has_table_item
+                && let Some(tbl_recipe) =
+                    find_craftable_recipe(host, bot, &recipes, "minecraft:crafting_table")
+                && !crafting_requires_table(&tbl_recipe)
+            {
+                let _ = execute_craft_once(host, bot, &tbl_recipe, 1);
+            }
+            if let Some(slot) = bot
+                .inventory_slots(host)
+                .and_then(|s| {
+                    s.iter()
+                        .find(|(idx, st)| {
+                            *idx < 36 && st.item().id(host) == "minecraft:crafting_table"
+                        })
+                        .map(|(idx, _)| *idx)
+                })
+                .and_then(|src| select_slot_to_hotbar(host, bot, src))
+            {
+                let [fx, fy, fz] = feet.map(|v| v.floor() as i32);
+                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let place_pos = [
+                        fx + dx,
+                        ground_surface_y(host, level, fx + dx, fy, fz + dz),
+                        fz + dz,
+                    ];
+                    if level
+                        .block_state(host, place_pos)
+                        .is_some_and(|s| replaceable_block(&s.block().id(host)))
+                        && let Some((sup, face)) = find_support(host, level, place_pos)
+                    {
+                        return Step::Control(format!(
+                            "place {} {} {} {} {}",
+                            slot, sup[0], sup[1], sup[2], face
+                        ));
+                    }
+                }
+            }
+            return Step::Done(
+                "I need a crafting table nearby (or 4 planks to place one) for that recipe.".into(),
+            );
         };
         if squared_distance(feet, center(table_pos)) > 4.2 * 4.2 {
             return Step::Control(format!(
@@ -2183,7 +2324,7 @@ fn armor_slot_and_tier(id: &str) -> Option<(i32, u32)> {
     Some((slot, tier))
 }
 
-fn equip_best_gear(host: &mut dyn ServerHost, bot: PlayerRef) -> usize {
+pub(crate) fn equip_best_gear(host: &mut dyn ServerHost, bot: PlayerRef) -> usize {
     let Some(slots) = bot.inventory_slots(host) else {
         return 0;
     };
@@ -3121,15 +3262,69 @@ fn run_craftable(host: &dyn ServerHost, bot: PlayerRef) -> String {
     format!("Craftable items: {}.", craftable.join(", "))
 }
 
+pub fn has_room_for_drops(host: &dyn ServerHost, level: LevelRef, bot: PlayerRef) -> bool {
+    let Some(bot_pos) = bot.entity().position(host) else {
+        return false;
+    };
+    let Some(slots) = bot.inventory_slots(host) else {
+        return false;
+    };
+    let occupied = slots.iter().filter(|(s, _)| *s < 36).count();
+    let has_free_slot = occupied < 36;
+    level
+        .entities_in(host, bot_pos.map(|v| v - 6.0), bot_pos.map(|v| v + 6.0))
+        .unwrap_or_default()
+        .into_iter()
+        .any(|e| {
+            let Some(item) = host.item_entity(e) else {
+                return false;
+            };
+            if has_free_slot {
+                return true;
+            }
+            let Some(stack) = item.stack(host) else {
+                return false;
+            };
+            let item_id = stack.item().id(host);
+            slots
+                .iter()
+                .any(|(s, st)| *s < 36 && st.item().id(host) == item_id && st.count() < 64)
+        })
+}
+
+pub fn hazard_escape_needed(host: &dyn ServerHost, level: LevelRef, bot: PlayerRef) -> bool {
+    let Some(pos) = bot.entity().position(host) else {
+        return false;
+    };
+    let [bx, by, bz] = pos.map(|v| v.floor() as i32);
+    for p in [[bx, by, bz], [bx, by - 1, bz]] {
+        if let Some(st) = level.block_state(host, p)
+            && matches!(
+                st.block().id(host).as_str(),
+                "minecraft:lava"
+                    | "minecraft:fire"
+                    | "minecraft:soul_fire"
+                    | "minecraft:magma_block"
+                    | "minecraft:sweet_berry_bush"
+                    | "minecraft:cactus"
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn needs_torch(host: &dyn ServerHost, level: LevelRef, bot: PlayerRef) -> bool {
     let Some(feet) = bot.entity().position(host) else {
         return false;
     };
-    let has_torch = bot
-        .inventory_slots(host)
-        .unwrap_or_default()
-        .into_iter()
-        .any(|(slot, s)| slot < 36 && s.item().id(host) == "minecraft:torch" && s.count() > 0);
+    let has_torch = bot.is_creative(host) == Some(true)
+        || bot
+            .inventory_slots(host)
+            .unwrap_or_default()
+            .into_iter()
+            .any(|(slot, s)| slot < 36 && s.item().id(host) == "minecraft:torch" && s.count() > 0);
     if !has_torch {
         return false;
     }
@@ -3260,6 +3455,11 @@ mod tests {
             ),
             "minecraft:glass"
         );
+        assert_eq!(resolve_craft_item("pickaxe"), "minecraft:wooden_pickaxe");
+        assert_eq!(resolve_craft_item("table"), "minecraft:crafting_table");
+        assert!(Job::from_mine("diamond", 4).is_ok());
+        assert!(matches!(Job::parse("view chest"), Some(Ok(Job::ViewChest))));
+        assert!(matches!(Job::parse("craftable"), Some(Ok(Job::Craftable))));
         assert!(!blueprint([0, 64, 0], "shelter").is_empty());
         assert!(!blueprint([0, 64, 0], "house").is_empty());
         assert!(!blueprint([0, 64, 0], "tower").is_empty());

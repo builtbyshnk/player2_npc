@@ -49,9 +49,9 @@ Use transfer to give items from companion to owner, deposit to take items from o
 Use defend to guard the owner from hostiles, attack for hostiles (empty mob when unspecified), hunt only when explicitly asked to hunt passive animals for food/drops. \
 Use set_weather (\"clear\", \"rain\", \"thunder\") and set_time (\"day\", \"noon\", \"sunset\", \"night\", \"midnight\") when asked. \
 Use {\"action\":\"remember\",\"note\":\"short fact\"} when asked to remember something important, {\"action\":\"save_place\",\"name\":\"home\"} to bookmark your current location under a name (no spaces, e.g. \"home\", \"mine\", \"farm\"), and {\"action\":\"go_to_place\",\"name\":\"home\"} to return to a saved place. \
-Use {\"action\":\"set_mode\",\"mode\":\"self_defense|cowardice|hunting|item_collecting|torch_placing|elbow_room|idle_staring|unstuck|self_preservation\",\"on\":true}, {\"action\":\"modes\"}, {\"action\":\"goal\",\"goal\":\"short goal\"}, {\"action\":\"end_goal\"}, {\"action\":\"move_away\",\"distance\":8}, {\"action\":\"discard\",\"item\":\"...\",\"count\":1}, {\"action\":\"dig_down\",\"depth\":3}, {\"action\":\"go_to_surface\"}, {\"action\":\"view_chest\"}, {\"action\":\"nearby_blocks\"}, {\"action\":\"entities\"}, {\"action\":\"craftable\"}, {\"action\":\"look_at\",\"target\":\"owner\"}, and {\"action\":\"clear_chat\"} when appropriate. \
+Use {\"action\":\"set_mode\",\"mode\":\"self_defense|cowardice|hunting|item_collecting|torch_placing|elbow_room|idle_staring|unstuck|self_preservation|hug_arms\",\"on\":true}, {\"action\":\"modes\"}, {\"action\":\"goal\",\"goal\":\"short goal\"}, {\"action\":\"end_goal\"}, {\"action\":\"move_away\",\"distance\":8}, {\"action\":\"discard\",\"item\":\"...\",\"count\":1}, {\"action\":\"dig_down\",\"depth\":3}, {\"action\":\"go_to_surface\"}, {\"action\":\"view_chest\"}, {\"action\":\"nearby_blocks\"}, {\"action\":\"entities\"}, {\"action\":\"craftable\"}, {\"action\":\"look_at\",\"target\":\"owner\"}, and {\"action\":\"clear_chat\"} when appropriate. \
 For house/hut/shelter builds, Player 2 automatically lays a foundation, corner log pillars, plank walls, glass windows, a door, a sloped roof, and interior torch lighting; pass empty material for balanced multi-material architecture or specify a block (e.g. \"minecraft:stone_bricks\", \"minecraft:spruce_planks\"). In Creative mode, any block is available automatically. \
-Use context (owner_name, owner_health, online_players, weather, time_of_day, dimension, biome, player_pos, companion_pos, companion_inventory, companion_holding, companion_game_mode, companion_health, companion_food, companion_mode, nearby_blocks, nearby_entities, saved_places, memories, recent_history) to answer accurately, stay context-aware, and address your owner naturally by name. \
+Use context (owner_name, owner_health, online_players, weather, time_of_day, dimension, biome, player_pos, companion_pos, companion_inventory, companion_holding, companion_game_mode, companion_health, companion_food, companion_mode, active_goal, active_modes, nearby_blocks, nearby_entities, saved_places, memories, recent_history) to answer accurately, stay context-aware, and address your owner naturally by name. \
 Never say an action succeeded before it runs. Use lowercase full resource ids, short single-line text, and no extra fields.";
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -80,6 +80,7 @@ pub struct Settings {
     pub server_token: Option<String>,
     pub player_name: Option<String>,
     pub auto_connect_server: bool,
+    pub hug_arms: bool,
 }
 
 impl Default for Settings {
@@ -100,6 +101,7 @@ impl Default for Settings {
             server_token: None,
             player_name: None,
             auto_connect_server: true,
+            hug_arms: false,
         }
     }
 }
@@ -666,7 +668,7 @@ fn intent_schema() -> Value {
         ("view_chest", json!({})),
         (
             "set_mode",
-            json!({"mode": {"type": "string", "enum": ["self_defense", "cowardice", "hunting", "item_collecting", "torch_placing", "elbow_room", "idle_staring", "unstuck", "self_preservation"]}, "on": {"type": "boolean"}}),
+            json!({"mode": {"type": "string", "enum": ["self_defense", "cowardice", "hunting", "item_collecting", "torch_placing", "elbow_room", "idle_staring", "unstuck", "self_preservation", "hug_arms"]}, "on": {"type": "boolean"}}),
         ),
         ("goal", json!({"goal": {"type": "string"}})),
         ("end_goal", json!({})),
@@ -911,5 +913,16 @@ mod tests {
                 Ok(expected)
             );
         }
+
+        let hug =
+            json!({"intent": {"action": "set_mode", "mode": "hug_arms", "on": true}}).to_string();
+        let hug_reply = json!({"choices": [{"message": {"content": hug}}]});
+        assert_eq!(
+            decode_intent(&hug_reply, "/choices/0/message/content", true),
+            Ok(Intent::SetMode {
+                mode: "hug_arms".into(),
+                on: true,
+            })
+        );
     }
 }

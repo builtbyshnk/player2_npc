@@ -54,25 +54,26 @@ impl Follow {
 
     pub fn relax_head(&mut self, p: &mut AcceptTeleportation) -> Option<MovePlayerPosRot> {
         let mut changed = false;
-        if p.pitch.abs() > 0.5 {
-            p.pitch = if p.pitch.abs() <= 15.0 {
-                0.0
-            } else {
-                p.pitch + (-p.pitch).clamp(-15.0, 15.0)
-            };
-            changed = true;
-        }
+        let mut desired_pitch = 0.0f32;
         if let Some((_, target)) = self.tracked {
             let dx = target[0] - p.x;
             let dz = target[2] - p.z;
-            if dx.hypot(dz) > 0.25 {
+            let horiz = dx.hypot(dz);
+            if horiz > 0.25 && horiz <= 14.0 {
                 let angle = (-dx).atan2(dz).to_degrees() as f32;
                 let turn = (angle - p.yaw + 180.).rem_euclid(360.) - 180.;
                 if turn.abs() > 2.0 {
                     p.yaw += turn.clamp(-20.0, 20.0);
                     changed = true;
                 }
+                let dy = (target[1] + 1.5) - (p.y + 1.62);
+                desired_pitch = (-(dy.atan2(horiz).to_degrees()) as f32).clamp(-35.0, 35.0);
             }
+        }
+        let pitch_delta = desired_pitch - p.pitch;
+        if pitch_delta.abs() > 0.8 {
+            p.pitch += pitch_delta.clamp(-15.0, 15.0);
+            changed = true;
         }
         changed.then_some(MovePlayerPosRot {
             x: p.x,
@@ -175,7 +176,17 @@ impl Follow {
                 (self.velocity - 0.08) * 0.98
             };
         }
-        let step_speed = if in_water { 0.14 } else { 0.21 };
+        let target_dist = self
+            .tracked
+            .map(|(_, t)| (t[0] - p.x).hypot(t[2] - p.z))
+            .unwrap_or(0.0);
+        let step_speed = if in_water {
+            0.15
+        } else if !self.pickup && target_dist > 6.5 {
+            0.27
+        } else {
+            0.21
+        };
         let fraction = step_speed / dist.max(step_speed);
         let candidate = [p.x + dx * fraction, pos[1], p.z + dz * fraction];
         if self.terrain.clear(candidate) {

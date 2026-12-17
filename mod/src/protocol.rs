@@ -197,6 +197,7 @@ impl Intent {
                     | "elbow_room"
                     | "unstuck"
                     | "self_preservation"
+                    | "hug_arms"
             ),
             Self::Goal { goal } => valid_text(goal, 160),
             Self::Remember { note } => valid_text(note, 160),
@@ -293,6 +294,10 @@ pub struct GameContext {
     pub memories: Vec<String>,
     #[serde(default)]
     pub recent_history: Vec<String>,
+    #[serde(default)]
+    pub active_goal: Option<String>,
+    #[serde(default)]
+    pub active_modes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -340,6 +345,9 @@ pub enum ClientMessage {
     SetSkin {
         value: Option<String>,
         signature: Option<String>,
+    },
+    SetHugArms {
+        enabled: bool,
     },
     Transcript {
         text: String,
@@ -713,5 +721,18 @@ mod tests {
             .validate()
         );
         assert!(Intent::Craftable {}.validate());
+        assert!(
+            Intent::SetMode {
+                mode: "hug_arms".into(),
+                on: true,
+            }
+            .validate()
+        );
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &ClientMessage::SetHugArms { enabled: true }).unwrap();
+        assert!(matches!(
+            read_frame::<_, ClientMessage>(&mut bytes.as_slice()).unwrap(),
+            ClientMessage::SetHugArms { enabled: true }
+        ));
     }
 }
