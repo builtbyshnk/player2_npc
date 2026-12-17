@@ -72,7 +72,54 @@ pub fn unregister_player(uuid: u128) {
         .retain(|_, (owner, _)| *owner != uuid);
 }
 
-static BRIDGE: LazyLock<Mutex<BridgeState>> = LazyLock::new(|| Mutex::new(BridgeState::default()));
+fn token_store_path() -> std::path::PathBuf {
+    if std::path::Path::new("/data").is_dir() {
+        std::path::PathBuf::from("/data/player2-bridge-tokens.json")
+    } else {
+        std::path::PathBuf::from("player2-bridge-tokens.json")
+    }
+}
+
+fn load_persisted_tokens() -> HashMap<String, (u128, String)> {
+    let Ok(bytes) = std::fs::read(token_store_path()) else {
+        return HashMap::new();
+    };
+    let Ok(entries) = serde_json::from_slice::<HashMap<String, (String, String)>>(&bytes) else {
+        return HashMap::new();
+    };
+    entries
+        .into_iter()
+        .filter_map(|(token, (uuid_hex, player))| {
+            u128::from_str_radix(&uuid_hex, 16)
+                .ok()
+                .map(|uuid| (token, (uuid, player)))
+        })
+        .collect()
+}
+
+fn save_persisted_tokens(tokens: &HashMap<String, (u128, String)>) {
+    let encoded: HashMap<&str, (String, &str)> = tokens
+        .iter()
+        .map(|(token, (uuid, player))| (token.as_str(), (format!("{uuid:032x}"), player.as_str())))
+        .collect();
+    let Ok(bytes) = serde_json::to_vec_pretty(&encoded) else {
+        return;
+    };
+    let path = token_store_path();
+    let _ = std::fs::write(&path, bytes);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+static BRIDGE: LazyLock<Mutex<BridgeState>> = LazyLock::new(|| {
+    Mutex::new(BridgeState {
+        tokens: load_persisted_tokens(),
+        ..BridgeState::default()
+    })
+});
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
 
@@ -258,6 +305,7 @@ fn handle_client(stream: TcpStream) {
             bridge
                 .tokens
                 .insert(token.clone(), (uuid, canonical.clone()));
+            save_persisted_tokens(&bridge.tokens);
             (
                 uuid,
                 ServerMessage::Linked {
@@ -286,6 +334,7 @@ fn handle_client(stream: TcpStream) {
             let token = generate_token();
             bridge.tokens.retain(|_, (owner, _)| *owner != uuid);
             bridge.tokens.insert(token.clone(), (uuid, player.clone()));
+            save_persisted_tokens(&bridge.tokens);
             (uuid, ServerMessage::Linked { token, player })
         }
         ClientMessage::Auth { version, token } => {

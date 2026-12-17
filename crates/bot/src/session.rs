@@ -124,15 +124,33 @@ pub fn run(
     let mut walking = !managed;
     let mut dig = None;
     let mut miner = crate::mining::Miner::default();
+    let mut performer = crate::actions::Performer::default();
+    let mut pending_actions: Vec<crate::actions::ActionCmd> = Vec::new();
     let mut last_control = Instant::now();
     let mut respawning = false;
     let mut last_respawn = None;
-    let (controls, commands) = sync_channel(4);
+    enum PipeMsg {
+        Motion {
+            walk: bool,
+            pos: [f64; 3],
+            pickup: bool,
+            dig: Option<crate::mining::Dig>,
+        },
+        Action(crate::actions::ActionCmd),
+    }
+    let (controls, commands) = sync_channel(16);
     if managed {
         std::thread::spawn(move || {
             for line in std::io::stdin().lines().map_while(std::result::Result::ok) {
-                let control = if let Some(d) = crate::mining::Dig::parse(&line) {
-                    (false, [0.; 3], false, Some(d))
+                let msg = if let Some(d) = crate::mining::Dig::parse(&line) {
+                    PipeMsg::Motion {
+                        walk: false,
+                        pos: [0.; 3],
+                        pickup: false,
+                        dig: Some(d),
+                    }
+                } else if let Some(act) = crate::actions::ActionCmd::parse(&line) {
+                    PipeMsg::Action(act)
                 } else {
                     let pickup = line.starts_with("pickup ");
                     let Some((walk, pos)) =
@@ -140,9 +158,14 @@ pub fn run(
                     else {
                         continue;
                     };
-                    (walk, pos, pickup, None)
+                    PipeMsg::Motion {
+                        walk,
+                        pos,
+                        pickup,
+                        dig: None,
+                    }
                 };
-                if controls.send(control).is_err() {
+                if controls.send(msg).is_err() {
                     return;
                 }
             }
@@ -174,21 +197,40 @@ pub fn run(
                 && let Some(f) = follow.as_mut()
                 && let Some(p) = spawn.pose.as_mut()
             {
-                for (enabled, pos, pickup, task) in commands.try_iter() {
-                    f.set_pickup(pickup);
-                    dig = task;
-                    walking = enabled;
-                    last_control = Instant::now();
-                    // The server's owner UUID is authoritative even when the game
-                    // omits the owner's spawn packet during a long-distance summon.
-                    f.tracked = Some((-1, pos));
+                for msg in commands.try_iter() {
+                    match msg {
+                        PipeMsg::Motion {
+                            walk,
+                            pos,
+                            pickup,
+                            dig: task,
+                        } => {
+                            f.set_pickup(pickup);
+                            dig = task;
+                            walking = walk;
+                            last_control = Instant::now();
+                            // The server's owner UUID is authoritative even when the game
+                            // omits the owner's spawn packet during a long-distance summon.
+                            f.tracked = Some((-1, pos));
+                        }
+                        PipeMsg::Action(act) => {
+                            last_control = Instant::now();
+                            pending_actions.push(act);
+                        }
+                    }
                 }
                 if respawning || (managed && last_control.elapsed() > Duration::from_millis(500)) {
                     dig = None;
                     walking = false;
+                    pending_actions.clear();
                 }
                 if let Some(m) = f.tick_controlled(p, walking) {
                     client.send(&Out::MovePlayerPosRot(m).encode())?;
+                }
+                for act in pending_actions.drain(..) {
+                    for packet in performer.execute(p, act) {
+                        client.send(&packet.encode())?;
+                    }
                 }
                 for packet in miner.tick(p, dig) {
                     client.send(&packet.encode())?;

@@ -26,7 +26,8 @@ use horizon::{
 };
 use player2_npc_protocol::{Prompt, data_dir};
 use provider::{
-    Backend, GROQ_PRESETS, OLLAMA_PRESETS, Provider, Settings, credential, groq_key_present,
+    Backend, GROQ_PRESETS, OLLAMA_PRESETS, Provider, Settings, credential, fetch_mojang_skin,
+    groq_key_present, sign_skin_png,
 };
 use std::path::PathBuf;
 use std::process::Command;
@@ -158,7 +159,10 @@ fn main() {
                             bridge_status,
                             panel_voice_tx,
                         );
-                        if has_saved_settings && panel.bridge_ok {
+                        if panel.bridge_ok
+                            && (has_saved_settings
+                                || (panel.groq_saved && panel.settings.backend == Backend::Groq))
+                        {
                             panel.test_provider(cx);
                         }
                         panel
@@ -192,6 +196,8 @@ enum ResultEvent {
     ),
     OllamaModels(Result<Vec<String>, String>),
     OllamaPull(String, Result<(), String>),
+    SkinSigned(Result<(String, Option<String>), String>),
+    UsernameSkinFetched(Result<(String, String, Option<String>, Vec<u8>), String>),
     ModInstalled(Result<PathBuf, String>),
     UpdateCheck(Result<Option<UpdateInfo>, String>, bool),
     UpdateInstall(Result<InstallOutcome, String>),
@@ -212,6 +218,8 @@ struct Panel {
     bridge_ok: bool,
     settings: Settings,
     companion_name: Entity<InputState>,
+    skin_username: Entity<InputState>,
+    signing_skin: bool,
     groq_key: Entity<InputState>,
     groq_saved: bool,
     model: Entity<InputState>,
@@ -287,6 +295,10 @@ impl Panel {
             companion_name: cx.new(|cx| {
                 InputState::new(window, cx).default_value(settings.companion_name.clone())
             }),
+            skin_username: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Minecraft username for skin (e.g. Notch)")
+            }),
+            signing_skin: false,
             groq_key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(if groq_saved {
@@ -360,7 +372,15 @@ impl Panel {
             panel.find_instances(cx);
             panel.refresh_horizon_context(cx);
         }
-        if !panel.settings.server_addr.trim().is_empty() && panel.settings.server_token.is_some() {
+        if panel.settings.auto_connect_server
+            && !panel.settings.server_addr.trim().is_empty()
+            && (panel.settings.server_token.is_some()
+                || panel
+                    .settings
+                    .player_name
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty()))
+        {
             panel.connect_server(cx);
         }
         cx.spawn(async move |this, cx| {
@@ -444,6 +464,51 @@ impl Panel {
                         Err(error) => self.status = error,
                     }
                 }
+                ResultEvent::SkinSigned(result) => {
+                    self.signing_skin = false;
+                    match result {
+                        Ok((value, signature)) => {
+                            self.settings.companion_skin_value = Some(value);
+                            self.settings.companion_skin_signature = signature;
+                            self.save_settings_to_disk();
+                            self.status = "Companion skin signed and synced live!".into();
+                        }
+                        Err(error) => {
+                            self.status = error;
+                        }
+                    }
+                }
+                ResultEvent::UsernameSkinFetched(result) => {
+                    self.signing_skin = false;
+                    match result {
+                        Ok((username, value, signature, png_bytes)) => {
+                            if let Some(dir) = &self.directory {
+                                let _ = std::fs::create_dir_all(dir);
+                                let skin_path = dir.join("companion-skin.png");
+                                let _ = std::fs::write(&skin_path, &png_bytes);
+                                if let Some(preview_bytes) =
+                                    render_minecraft_skin_preview(&png_bytes)
+                                {
+                                    let _ = std::fs::write(
+                                        dir.join("companion-preview.png"),
+                                        preview_bytes,
+                                    );
+                                }
+                                self.settings.companion_skin = skin_path.display().to_string();
+                            } else {
+                                self.settings.companion_skin = format!("mojang:{username}");
+                            }
+                            self.settings.companion_skin_value = Some(value);
+                            self.settings.companion_skin_signature = signature;
+                            self.save_settings_to_disk();
+                            self.status =
+                                format!("Loaded skin from '{username}' and updated live!");
+                        }
+                        Err(error) => {
+                            self.status = error;
+                        }
+                    }
+                }
                 ResultEvent::ModInstalled(Ok(path)) => {
                     self.status = format!(
                         "Installed mod to {}. Open Horizon Launcher, enable it in Mods, and launch!",
@@ -516,6 +581,12 @@ impl Panel {
                     self.talking = false;
                     self.voice_tx = None;
                     *self.active_voice_tx.lock().unwrap() = None;
+                    if reason.contains("Session expired")
+                        || reason.contains("Invalid or expired link code")
+                    {
+                        self.settings.server_token = None;
+                        self.save_settings_to_disk();
+                    }
                     self.status = reason;
                 }
             }
@@ -609,6 +680,7 @@ impl Panel {
             prompt: Some("Select Companion Skin PNG".into()),
         });
         let directory = self.directory.clone();
+        let sender = self.sender.clone();
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
                 return;
@@ -627,35 +699,68 @@ impl Panel {
                 });
                 return;
             }
+            let Ok(raw) = std::fs::read(&src) else {
+                let _ = this.update(cx, |this, cx| {
+                    this.status = "Could not read selected skin PNG.".into();
+                    cx.notify();
+                });
+                return;
+            };
+            let Some(preview_bytes) = render_minecraft_skin_preview(&raw) else {
+                let _ = this.update(cx, |this, cx| {
+                    this.status = "Use a valid 64x64 or 64x32 Minecraft skin PNG.".into();
+                    cx.notify();
+                });
+                return;
+            };
             let dest = directory
                 .as_ref()
                 .map(|dir| dir.join("companion-skin.png"))
                 .unwrap_or_else(|| src.clone());
-            if dest != src {
-                if let Some(parent) = dest.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if std::fs::copy(&src, &dest).is_err() {
+            if let Some(dir) = &directory {
+                let _ = std::fs::create_dir_all(dir);
+                if dest != src && std::fs::write(&dest, &raw).is_err() {
                     let _ = this.update(cx, |this, cx| {
-                        this.status = "Could not copy selected skin PNG.".into();
+                        this.status = "Could not save selected skin PNG.".into();
                         cx.notify();
                     });
                     return;
                 }
-            }
-            if let Ok(raw) = std::fs::read(&dest)
-                && let Some(preview_bytes) = render_minecraft_skin_preview(&raw)
-                && let Some(dir) = &directory
-            {
                 let _ = std::fs::write(dir.join("companion-preview.png"), preview_bytes);
             }
             let _ = this.update(cx, |this, cx| {
                 this.settings.companion_skin = dest.display().to_string();
-                this.status = "Companion skin updated. Click Save changes to persist.".into();
+                this.signing_skin = true;
+                this.status = "Signing skin for multiplayer…".into();
                 cx.notify();
+            });
+            std::thread::spawn(move || {
+                let result = sign_skin_png(&raw, directory.as_deref());
+                let _ = sender.send(ResultEvent::SkinSigned(result));
             });
         })
         .detach();
+    }
+
+    fn fetch_username_skin(&mut self, cx: &mut Context<Self>) {
+        if self.signing_skin {
+            return;
+        }
+        let username = self.skin_username.read(cx).value().trim().to_string();
+        if username.is_empty() {
+            self.status = "Enter a Minecraft username to load its skin.".into();
+            cx.notify();
+            return;
+        }
+        self.signing_skin = true;
+        self.status = format!("Fetching skin for {username}…");
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            let result = fetch_mojang_skin(&username)
+                .map(|(value, sig, png)| (username, value, sig, png));
+            let _ = sender.send(ResultEvent::UsernameSkinFetched(result));
+        });
+        cx.notify();
     }
 
     fn reset_companion_skin(&mut self, cx: &mut Context<Self>) {
@@ -664,7 +769,10 @@ impl Panel {
             let _ = std::fs::remove_file(dir.join("companion-preview.png"));
         }
         self.settings.companion_skin = "default".into();
-        self.status = "Reset companion skin to default.".into();
+        self.settings.companion_skin_value = None;
+        self.settings.companion_skin_signature = None;
+        self.save_settings_to_disk();
+        self.status = "Reset companion skin to default and updated live.".into();
         cx.notify();
     }
 
@@ -705,6 +813,8 @@ impl Panel {
                 .unwrap_or_default();
             saved.companion_name = name.clone();
             saved.companion_skin = self.settings.companion_skin.clone();
+            saved.companion_skin_value = self.settings.companion_skin_value.clone();
+            saved.companion_skin_signature = self.settings.companion_skin_signature.clone();
             if serde_json::to_vec_pretty(&saved)
                 .map_err(std::io::Error::other)
                 .and_then(|data| std::fs::write(path, data))
@@ -714,6 +824,9 @@ impl Panel {
                 let mut live = self.shared.lock().unwrap();
                 live.settings.companion_name = self.settings.companion_name.clone();
                 live.settings.companion_skin = self.settings.companion_skin.clone();
+                live.settings.companion_skin_value = self.settings.companion_skin_value.clone();
+                live.settings.companion_skin_signature =
+                    self.settings.companion_skin_signature.clone();
                 live.generation = live.generation.wrapping_add(1);
                 self.status = "Companion saved and updated live.".into();
             } else {
@@ -827,9 +940,9 @@ impl Panel {
     fn open_launcher(&mut self, cx: &mut Context<Self>) {
         let launcher = self.launcher.read(cx).value();
         self.status = if Command::new(launcher.trim()).spawn().is_ok() {
-            "Opened Horizon Launcher. Join your server (no client mod needed) and click Connect."
+            "Opened Horizon Launcher. Join your server and click Connect."
         } else {
-            "Open Horizon Launcher, join your server (no client mod needed), and click Connect."
+            "Open Horizon Launcher, join your server, and click Connect."
         }
         .into();
         cx.notify();
@@ -857,12 +970,19 @@ impl Panel {
             return;
         }
         let username = self.link_code.read(cx).value().trim().to_string();
-        let auth = if !username.is_empty() {
-            ServerAuth::Player(username)
-        } else if let Some(token) = &self.settings.server_token {
+        let auth = if let Some(token) = &self.settings.server_token
+            && (username.is_empty()
+                || self
+                    .settings
+                    .player_name
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&username)))
+        {
             ServerAuth::Token(token.clone())
+        } else if !username.is_empty() {
+            ServerAuth::Player(username)
         } else {
-            self.status = "Enter your Minecraft username (e.g. Steve).".into();
+            self.status = "Enter your Minecraft username (e.g. Steve) or /companion link code.".into();
             cx.notify();
             return;
         };
@@ -1187,15 +1307,15 @@ impl Panel {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(cx.theme().foreground)
-                                    .child("Server Connection (No Client Mod Needed)"),
+                                    .child("Server Connection"),
                             ),
                     )
                     .child(if connected {
-                        Tag::success().small().child(link_label)
+                        success_tag(link_label)
                     } else if self.server_connecting {
-                        Tag::warning().small().child(link_label)
+                        warning_tag(link_label)
                     } else {
-                        Tag::secondary().small().child(link_label)
+                        secondary_tag(link_label)
                     }),
             )
             .when(
@@ -1534,7 +1654,7 @@ impl Panel {
                 div()
                     .text_xs()
                     .text_color(muted)
-                    .child("Players join with vanilla Official Horizon or Horizon Free — no client mod needed."),
+                    .child("Players join with Official Horizon or Horizon Free."),
             )
     }
 }
@@ -1625,8 +1745,7 @@ impl Render for Panel {
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child("Player 2 NPC"),
-                                    )
-                                    .child(Tag::secondary().small().child("No Client Mod")),
+                                    ),
                             )
                             .child(
                                 h_flex()
@@ -1837,7 +1956,7 @@ impl Render for Panel {
                                     )
                                     .child(if self.talking {
                                         div()
-                                            .child(Tag::danger().small().child("Listening…"))
+                                            .child(danger_tag("Listening…"))
                                             .with_animation(
                                                 "talking-pulse",
                                                 Animation::new(Duration::from_millis(900))
@@ -1847,14 +1966,10 @@ impl Render for Panel {
                                             )
                                             .into_any_element()
                                     } else if self.settings.voice {
-                                        Tag::success()
-                                            .small()
-                                            .child("Voice Ready")
+                                        success_tag("Voice Ready")
                                             .into_any_element()
                                     } else {
-                                        Tag::secondary()
-                                            .small()
-                                            .child("Click to Talk")
+                                        secondary_tag("Click to Talk")
                                             .into_any_element()
                                     }),
                             )
@@ -1946,7 +2061,7 @@ impl Render for Panel {
                                                         h_flex()
                                                             .gap_2()
                                                             .items_center()
-                                                            .child(Tag::success().small().child("AI Ready"))
+                                                            .child(success_tag("AI Ready"))
                                                             .child(div().text_sm().text_color(muted).child(ai_summary.clone())),
                                                     )
                                                     .child(
@@ -1980,7 +2095,7 @@ impl Render for Panel {
                                                         h_flex()
                                                             .gap_2()
                                                             .items_center()
-                                                            .child(Tag::success().small().child("AI Ready"))
+                                                            .child(success_tag("AI Ready"))
                                                             .child(div().text_sm().text_color(muted).child(ai_summary.clone())),
                                                     )
                                                     .child(
@@ -2023,6 +2138,25 @@ impl Render for Panel {
                                                         .child(
                                                             h_flex()
                                                                 .gap_2()
+                                                                .items_center()
+                                                                .child(div().flex_1().child(Input::new(&self.skin_username)))
+                                                                .child(
+                                                                    Button::new("fetch-mc-skin")
+                                                                        .label(if self.signing_skin {
+                                                                            "Updating…"
+                                                                        } else {
+                                                                            "Use Player Skin"
+                                                                        })
+                                                                        .small()
+                                                                        .outline()
+                                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                                            this.fetch_username_skin(cx);
+                                                                        })),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            h_flex()
+                                                                .gap_2()
                                                                 .flex_wrap()
                                                                 .child(
                                                                     Button::new("browse-skin")
@@ -2042,7 +2176,7 @@ impl Render for Panel {
                                                                         })),
                                                                 ),
                                                         )
-                                                        .child(div().text_xs().text_color(muted).child("Browse a 64x64 Minecraft skin PNG or click Save changes to update your companion live.")),
+                                                        .child(div().text_xs().text_color(muted).child("Browse a 64x64 Minecraft skin PNG, load any player's skin, or click Save changes to update live.")),
                                                 )
                                                 .child(
                                                     Button::new("save-companion")
@@ -2079,6 +2213,16 @@ impl Render for Panel {
                                                             .label("Speak replies")
                                                             .on_click(cx.listener(|this, checked, _, cx| {
                                                                 this.settings.speak = *checked;
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        Switch::new("auto-connect")
+                                                            .checked(self.settings.auto_connect_server)
+                                                            .label("Auto-connect server")
+                                                            .on_click(cx.listener(|this, checked, _, cx| {
+                                                                this.settings.auto_connect_server = *checked;
+                                                                this.save_settings_to_disk();
                                                                 cx.notify();
                                                             })),
                                                     ),
@@ -2288,8 +2432,8 @@ fn companion_preview(skin_path: Option<PathBuf>, name: String, cx: &App) -> Div 
                 .w_full()
                 .items_center()
                 .justify_between()
-                .child(Tag::success().small().child("LIVE PREVIEW"))
-                .child(Tag::secondary().small().child(if is_custom {
+                .child(success_tag("LIVE PREVIEW"))
+                .child(secondary_tag(if is_custom {
                     "Custom PNG"
                 } else {
                     "Default Skin"
@@ -2424,18 +2568,14 @@ fn server_list_row(
             h_flex()
                 .items_center()
                 .gap_1p5()
-                .when_some(players, |row, count| {
-                    row.child(Tag::secondary().small().child(count))
-                })
+                .when_some(players, |row, count| row.child(secondary_tag(count)))
                 .child(if is_wss {
-                    Tag::success().small().child("WSS")
+                    success_tag("WSS")
                 } else {
-                    Tag::secondary().small().child("TCP")
+                    secondary_tag("TCP")
                 })
-                .child(Tag::secondary().small().child(source))
-                .when(selected, |row| {
-                    row.child(Tag::info().small().child("Selected"))
-                }),
+                .child(secondary_tag(source))
+                .when(selected, |row| row.child(info_tag("Selected"))),
         )
 }
 
@@ -2448,11 +2588,56 @@ fn button(id: impl Into<ElementId>, title: impl Into<SharedString>, selected: bo
     }
 }
 
+fn success_tag(label: impl Into<SharedString>) -> Tag {
+    Tag::success()
+        .small()
+        .bg(rgb(0x166534))
+        .border_color(rgb(0x22c55e))
+        .text_color(rgb(0xffffff))
+        .child(label.into())
+}
+
+fn info_tag(label: impl Into<SharedString>) -> Tag {
+    Tag::info()
+        .small()
+        .bg(rgb(0x1e40af))
+        .border_color(rgb(0x3b82f6))
+        .text_color(rgb(0xffffff))
+        .child(label.into())
+}
+
+fn warning_tag(label: impl Into<SharedString>) -> Tag {
+    Tag::warning()
+        .small()
+        .bg(rgb(0x92400e))
+        .border_color(rgb(0xf59e0b))
+        .text_color(rgb(0xffffff))
+        .child(label.into())
+}
+
+fn danger_tag(label: impl Into<SharedString>) -> Tag {
+    Tag::danger()
+        .small()
+        .bg(rgb(0x991b1b))
+        .border_color(rgb(0xef4444))
+        .text_color(rgb(0xffffff))
+        .child(label.into())
+}
+
+fn secondary_tag(label: impl Into<SharedString>) -> Tag {
+    Tag::secondary()
+        .small()
+        .bg(rgb(0x334155))
+        .border_color(rgb(0x64748b))
+        .text_color(rgb(0xf8fafc))
+        .child(label.into())
+}
+
 fn badge(label: &'static str, active: bool) -> Tag {
     if active {
-        Tag::success().small().child(label)
+        success_tag(label)
     } else {
-        Tag::secondary().small().child(label)
+        secondary_tag(label)
     }
 }
 

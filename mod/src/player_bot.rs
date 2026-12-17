@@ -227,16 +227,40 @@ pub fn summon(host: &mut dyn ServerHost, player: PlayerRef) -> Result<&'static s
     });
     Ok("PlayerTwo is joining.")
 }
+pub fn bot_player(owner: u128, host: &dyn ServerHost) -> Option<PlayerRef> {
+    let identity = owned(owner)?;
+    let slot = identity.bot.lock().unwrap();
+    slot.as_ref().filter(|b| b.placed && !b.closing)?;
+    host.player(identity.id)
+}
+pub fn mode_label(owner: u128) -> String {
+    let Some(identity) = owned(owner) else {
+        return "idle".into();
+    };
+    let slot = identity.bot.lock().unwrap();
+    let Some(bot) = slot.as_ref().filter(|b| !b.closing) else {
+        return "idle".into();
+    };
+    if !bot.placed {
+        return "joining".into();
+    }
+    if let Some(job) = bot.job.as_ref() {
+        return job.label();
+    }
+    if bot.walking {
+        "following".into()
+    } else {
+        "staying".into()
+    }
+}
 pub fn request(owner: u128, job: Job) -> String {
     if let Some(identity) = owned(owner)
         && let Some(bot) = identity.bot.lock().unwrap().as_mut()
         && bot.placed
         && !bot.closing
     {
-        if bot.job.is_some() {
-            return "A task is running. Use /companion stop first.".into();
-        }
         bot.job = Some(job);
+        bot.recovery = Recovery::default();
         bot.next_update = Instant::now();
         return "On it.".into();
     }
@@ -247,6 +271,8 @@ pub fn order(owner: u128, walk: bool) -> String {
         && let Some(bot) = identity.bot.lock().unwrap().as_mut()
         && !bot.closing
     {
+        bot.job = None;
+        bot.recovery = Recovery::default();
         bot.control(walk);
         return if walk {
             "PlayerTwo is following you."
@@ -364,6 +390,7 @@ fn tick_slot(host: &mut dyn ServerHost, level: LevelRef, identity: &Slot) -> Opt
             Step::Done(message) => {
                 bot.job = None;
                 bot.recovery = Recovery::default();
+                bot.control(bot.walking);
                 bot.update(target);
                 drop(slot);
                 outcome(host, player, message);

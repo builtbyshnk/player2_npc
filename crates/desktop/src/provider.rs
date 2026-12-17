@@ -20,18 +20,31 @@ pub const OLLAMA_PRESETS: &[(&str, &str)] = &[
     ("qwen3:8b", "Qwen 3 8B"),
     ("llama3.2:3b", "Llama 3.2 3B (Light)"),
 ];
-const SYSTEM: &str = "You are the player's friendly game companion. \
-The permitted action objects are {\"action\":\"chat\",\"text\":\"short reply\"}, {\"action\":\"follow\"}, \
-{\"action\":\"stay\"}, {\"action\":\"stop\"}, {\"action\":\"inventory\"}, {\"action\":\"give_all\"}, {\"action\":\"defend\"}, {\"action\":\"attack\",\"mob\":\"minecraft:zombie\"}, \
-{\"action\":\"transfer\",\"item\":\"minecraft:cobblestone\",\"count\":10}, {\"action\":\"set_weather\",\"weather\":\"clear\"}, \
-and {\"action\":\"set_time\",\"time\":\"day\"}. \
-Use set_weather with \"clear\" when asked to clear weather, stop rain, or make it sunny (\"rain\" or \"thunder\" for rain/storms). \
-Use set_time with \"day\", \"noon\", \"sunset\", \"night\", or \"midnight\" when asked to change the time of day. \
-Use inventory when asked what you carry, and give_all when asked to give everything you carry. Use defend when asked to protect the player or fight alongside them. For attack without a specified species use an empty mob string. Transfer means giving the requested items to the owner. \
-A polite request like “Can you give me 10 cobblestone?” is a transfer request. Preserve the requested item and count. \
-Use the provided context (online_players, weather, time_of_day, dimension, biome, player_pos, companion_pos, companion_inventory, player_name) to answer questions accurately in chat, such as how many players are online, who is online, current weather, time, biome, or coordinates. \
-The engine will report action results. Do not say an action succeeded before it runs. For questions, ambiguity, and unsupported actions use chat. \
-Use lowercase full resource ids, short single-line text, and no extra fields.";
+const SYSTEM: &str = "You are the player's friendly autonomous Minecraft companion (Player 2). \
+The permitted action objects are: \
+{\"action\":\"chat\",\"text\":\"short reply\"}, \
+{\"action\":\"follow\"}, {\"action\":\"stay\"}, {\"action\":\"stop\"}, \
+{\"action\":\"inventory\"}, {\"action\":\"give_all\"}, {\"action\":\"collect_drops\"}, \
+{\"action\":\"transfer\",\"item\":\"minecraft:cobblestone\",\"count\":10}, \
+{\"action\":\"deposit\",\"item\":\"minecraft:iron_pickaxe\",\"count\":1}, \
+{\"action\":\"mine\",\"block\":\"minecraft:oak_log\",\"count\":4}, \
+{\"action\":\"place\",\"block\":\"minecraft:torch\",\"count\":1}, \
+{\"action\":\"build\",\"structure\":\"shelter\"}, \
+{\"action\":\"craft\",\"item\":\"minecraft:wooden_pickaxe\",\"count\":1}, \
+{\"action\":\"smelt\",\"item\":\"minecraft:raw_iron\",\"count\":4}, \
+{\"action\":\"chest\",\"mode\":\"store\",\"item\":\"minecraft:cobblestone\",\"count\":32}, \
+{\"action\":\"defend\"}, {\"action\":\"attack\",\"mob\":\"minecraft:zombie\"}, {\"action\":\"hunt\",\"mob\":\"minecraft:cow\"}, \
+{\"action\":\"eat\"}, {\"action\":\"equip\",\"item\":\"\"}, {\"action\":\"sleep\"}, {\"action\":\"status\"}, \
+{\"action\":\"go_to\",\"x\":10,\"y\":64,\"z\":-20}, \
+{\"action\":\"set_weather\",\"weather\":\"clear\"}, and {\"action\":\"set_time\",\"time\":\"day\"}. \
+Use mine for mining/chopping/gathering blocks (e.g. \"chop 5 wood\" -> mine minecraft:oak_log count 5; \"mine some coal\" -> mine minecraft:coal_ore count 4). \
+Use place to place blocks, build for structures (\"shelter\", \"hut\", \"pillar\", \"bridge\", \"wall\", \"platform\", \"staircase\", \"torch\"). \
+Use craft for crafting items/tools/planks/sticks/tables/furnaces/chests, smelt for smelting ores/food in a furnace, chest (\"store\" or \"take\", empty item for all) for chest storage. \
+Use transfer to give items from companion to owner, deposit to take items from owner to companion, collect_drops to pick up loose items, eat when hungry/hurt, equip (empty item for best weapon/armor) to gear up, sleep to rest in a bed, status to report health/food/position/task. \
+Use defend to guard the owner from hostiles, attack for hostiles (empty mob when unspecified), hunt only when explicitly asked to hunt passive animals for food/drops. \
+Use set_weather (\"clear\", \"rain\", \"thunder\") and set_time (\"day\", \"noon\", \"sunset\", \"night\", \"midnight\") when asked. \
+Use context (online_players, weather, time_of_day, dimension, biome, player_pos, companion_pos, companion_inventory, companion_health, companion_food, companion_mode, nearby_blocks, nearby_entities, player_name) to answer questions accurately in chat. \
+Never say an action succeeded before it runs. Use lowercase full resource ids, short single-line text, and no extra fields.";
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -46,6 +59,8 @@ pub enum Backend {
 pub struct Settings {
     pub companion_name: String,
     pub companion_skin: String,
+    pub companion_skin_value: Option<String>,
+    pub companion_skin_signature: Option<String>,
     pub backend: Backend,
     pub groq_model: String,
     pub ollama_model: String,
@@ -56,6 +71,7 @@ pub struct Settings {
     pub server_addr: String,
     pub server_token: Option<String>,
     pub player_name: Option<String>,
+    pub auto_connect_server: bool,
 }
 
 impl Default for Settings {
@@ -63,6 +79,8 @@ impl Default for Settings {
         Self {
             companion_name: "Companion".into(),
             companion_skin: "teal".into(),
+            companion_skin_value: None,
+            companion_skin_signature: None,
             backend: Backend::Groq,
             groq_model: "openai/gpt-oss-20b".into(),
             ollama_model: "qwen3:4b".into(),
@@ -73,6 +91,7 @@ impl Default for Settings {
             server_addr: String::new(),
             server_token: None,
             player_name: None,
+            auto_connect_server: true,
         }
     }
 }
@@ -276,6 +295,205 @@ impl Provider {
     }
 }
 
+pub fn sign_skin_png(
+    png_bytes: &[u8],
+    cache_dir: Option<&std::path::Path>,
+) -> Result<(String, Option<String>), String> {
+    use sha2::{Digest, Sha256};
+
+    let hash: String = Sha256::digest(png_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if let Some(dir) = cache_dir {
+        let cache_file = dir.join("skin-cache.json");
+        if let Ok(raw) = std::fs::read(&cache_file)
+            && let Ok(map) =
+                serde_json::from_slice::<std::collections::HashMap<String, (String, Option<String>)>>(
+                    &raw,
+                )
+            && let Some(cached) = map.get(&hash)
+        {
+            return Ok(cached.clone());
+        }
+    }
+
+    let http = Client::builder()
+        .user_agent(concat!("player2-npc/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(25))
+        .no_proxy()
+        .build()
+        .map_err(|_| "Could not initialize HTTP client for skin signing.".to_string())?;
+
+    let part = multipart::Part::bytes(png_bytes.to_vec())
+        .file_name("skin.png")
+        .mime_str("image/png")
+        .map_err(|_| "Could not prepare skin PNG upload.".to_string())?;
+    let form = multipart::Form::new()
+        .part("file", part)
+        .text("visibility", "1");
+
+    let response = http
+        .post("https://api.mineskin.org/generate/upload")
+        .multipart(form)
+        .send()
+        .map_err(|_| "Could not reach MineSkin to sign the skin PNG.".to_string())?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Skin signing service returned HTTP {}. Try again in a few seconds.",
+            response.status().as_u16()
+        ));
+    }
+    let payload = read_json(response)?;
+    let value = payload
+        .pointer("/data/texture/value")
+        .and_then(Value::as_str)
+        .ok_or("Skin signing response missed texture value.")?
+        .to_owned();
+    let signature = payload
+        .pointer("/data/texture/signature")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    if let Some(dir) = cache_dir {
+        let _ = std::fs::create_dir_all(dir);
+        let cache_file = dir.join("skin-cache.json");
+        let mut map = std::fs::read(&cache_file)
+            .ok()
+            .and_then(|raw| {
+                serde_json::from_slice::<std::collections::HashMap<String, (String, Option<String>)>>(
+                    &raw,
+                )
+                .ok()
+            })
+            .unwrap_or_default();
+        map.insert(hash, (value.clone(), signature.clone()));
+        if let Ok(bytes) = serde_json::to_vec_pretty(&map) {
+            let _ = std::fs::write(cache_file, bytes);
+        }
+    }
+
+    Ok((value, signature))
+}
+
+pub fn fetch_mojang_skin(username: &str) -> Result<(String, Option<String>, Vec<u8>), String> {
+    let trimmed = username.trim();
+    if !(1..=16).contains(&trimmed.len())
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err("Enter a valid Minecraft username (1–16 letters, numbers, or _).".into());
+    }
+    let http = Client::builder()
+        .user_agent(concat!("player2-npc/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(15))
+        .no_proxy()
+        .build()
+        .map_err(|_| "Could not initialize HTTP client.".to_string())?;
+
+    let profile_resp = http
+        .get(format!(
+            "https://api.mojang.com/users/profiles/minecraft/{trimmed}"
+        ))
+        .send()
+        .map_err(|_| "Could not reach Mojang profile service.".to_string())?;
+    if !profile_resp.status().is_success() {
+        return Err(format!("Minecraft player '{trimmed}' was not found."));
+    }
+    let profile_json = read_json(profile_resp)?;
+    let uuid = profile_json
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or("Missing player UUID from Mojang.")?;
+
+    let session_resp = http
+        .get(format!(
+            "https://sessionserver.mojang.com/session/minecraft/profile/{uuid}?unsigned=false"
+        ))
+        .send()
+        .map_err(|_| "Could not reach Mojang session server.".to_string())?;
+    if !session_resp.status().is_success() {
+        return Err(format!(
+            "Could not load skin for '{trimmed}' (HTTP {}).",
+            session_resp.status().as_u16()
+        ));
+    }
+    let session_json = read_json(session_resp)?;
+    let tex_prop = session_json
+        .get("properties")
+        .and_then(Value::as_array)
+        .and_then(|props| {
+            props
+                .iter()
+                .find(|p| p.get("name").and_then(Value::as_str) == Some("textures"))
+        })
+        .ok_or("That player has no custom skin textures.")?;
+    let value = tex_prop
+        .get("value")
+        .and_then(Value::as_str)
+        .ok_or("Missing skin texture value.")?
+        .to_owned();
+    let signature = tex_prop
+        .get("signature")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let decoded = decode_base64_str(&value)
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .ok_or("Could not decode skin texture JSON.")?;
+    let skin_url = decoded
+        .pointer("/textures/SKIN/url")
+        .and_then(Value::as_str)
+        .ok_or("That player uses a default skin.")?;
+    let png_resp = http
+        .get(skin_url)
+        .send()
+        .map_err(|_| "Could not download player skin image.".to_string())?;
+    if !png_resp.status().is_success() {
+        return Err("Failed to download player skin PNG.".into());
+    }
+    let png_bytes = read_bytes(png_resp)?;
+    Ok((value, signature, png_bytes))
+}
+
+fn decode_base64_str(input: &str) -> Option<Vec<u8>> {
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    for chunk in clean.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
 fn decode_intent(body: &Value, pointer: &str, strict_groq: bool) -> Result<Intent, String> {
     let value = body
         .pointer(pointer)
@@ -302,9 +520,25 @@ fn ollama_intent_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["chat", "follow", "stay", "stop", "inventory", "give_all", "defend", "attack", "transfer", "set_weather", "set_time"]},
-            "text": {"type": "string"}, "mob": {"type": "string"},
-            "item": {"type": "string"}, "count": {"type": "integer"},
+            "action": {
+                "type": "string",
+                "enum": [
+                    "chat", "follow", "stay", "stop", "inventory", "give_all", "collect_drops",
+                    "defend", "attack", "hunt", "transfer", "deposit", "mine", "place", "build",
+                    "craft", "smelt", "eat", "equip", "go_to", "sleep", "chest", "status",
+                    "set_weather", "set_time"
+                ]
+            },
+            "text": {"type": "string"},
+            "mob": {"type": "string"},
+            "item": {"type": "string"},
+            "block": {"type": "string"},
+            "structure": {"type": "string", "enum": ["shelter", "hut", "pillar", "bridge", "wall", "platform", "staircase", "torch"]},
+            "mode": {"type": "string", "enum": ["store", "take"]},
+            "count": {"type": "integer"},
+            "x": {"type": "integer"},
+            "y": {"type": "integer"},
+            "z": {"type": "integer"},
             "weather": {"type": "string", "enum": ["clear", "rain", "thunder"]},
             "time": {"type": "string", "enum": ["day", "noon", "sunset", "night", "midnight"]}
         },
@@ -320,12 +554,50 @@ fn intent_schema() -> Value {
         ("stop", json!({})),
         ("inventory", json!({})),
         ("give_all", json!({})),
+        ("collect_drops", json!({})),
         ("defend", json!({})),
         ("attack", json!({"mob": {"type": "string"}})),
+        ("hunt", json!({"mob": {"type": "string"}})),
         (
             "transfer",
             json!({"item": {"type": "string"}, "count": {"type": "integer"}}),
         ),
+        (
+            "deposit",
+            json!({"item": {"type": "string"}, "count": {"type": "integer"}}),
+        ),
+        (
+            "mine",
+            json!({"block": {"type": "string"}, "count": {"type": "integer"}}),
+        ),
+        (
+            "place",
+            json!({"block": {"type": "string"}, "count": {"type": "integer"}}),
+        ),
+        (
+            "build",
+            json!({"structure": {"type": "string", "enum": ["shelter", "hut", "pillar", "bridge", "wall", "platform", "staircase", "torch"]}}),
+        ),
+        (
+            "craft",
+            json!({"item": {"type": "string"}, "count": {"type": "integer"}}),
+        ),
+        (
+            "smelt",
+            json!({"item": {"type": "string"}, "count": {"type": "integer"}}),
+        ),
+        ("eat", json!({})),
+        ("equip", json!({"item": {"type": "string"}})),
+        (
+            "go_to",
+            json!({"x": {"type": "integer"}, "y": {"type": "integer"}, "z": {"type": "integer"}}),
+        ),
+        ("sleep", json!({})),
+        (
+            "chest",
+            json!({"mode": {"type": "string", "enum": ["store", "take"]}, "item": {"type": "string"}, "count": {"type": "integer"}}),
+        ),
+        ("status", json!({})),
         (
             "set_weather",
             json!({"weather": {"type": "string", "enum": ["clear", "rain", "thunder"]}}),
@@ -464,6 +736,41 @@ mod tests {
         assert_eq!(
             decode_intent(&time_reply, "/message/content", false),
             Ok(Intent::SetTime { time: "day".into() })
+        );
+    }
+
+    #[test]
+    fn mindcraft_skills_decode_for_both_providers() {
+        let mine = json!({"intent": {"action": "mine", "block": "minecraft:oak_log", "count": 4}})
+            .to_string();
+        let mine_reply = json!({"choices": [{"message": {"content": mine}}]});
+        assert_eq!(
+            decode_intent(&mine_reply, "/choices/0/message/content", true),
+            Ok(Intent::Mine {
+                block: "minecraft:oak_log".into(),
+                count: 4
+            })
+        );
+
+        let build = json!({"action": "build", "structure": "shelter"}).to_string();
+        let build_reply = json!({"message": {"content": build}});
+        assert_eq!(
+            decode_intent(&build_reply, "/message/content", false),
+            Ok(Intent::Build {
+                structure: "shelter".into()
+            })
+        );
+
+        let craft =
+            json!({"intent": {"action": "craft", "item": "minecraft:wooden_pickaxe", "count": 1}})
+                .to_string();
+        let craft_reply = json!({"choices": [{"message": {"content": craft}}]});
+        assert_eq!(
+            decode_intent(&craft_reply, "/choices/0/message/content", true),
+            Ok(Intent::Craft {
+                item: "minecraft:wooden_pickaxe".into(),
+                count: 1
+            })
         );
     }
 }

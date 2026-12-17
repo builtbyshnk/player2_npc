@@ -1,8 +1,23 @@
 //! Owner requests run during a level tick, outside command actor swaps.
-use crate::server::{near, squared_distance};
+use crate::server::{hostile, near, squared_distance};
 use mod_api::*;
+use std::collections::BTreeMap;
 
 type Pos = [i32; 3];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CombatMode {
+    Defend,
+    Attack,
+    Hunt,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ChestMode {
+    Store,
+    Take,
+}
+
 pub enum Job {
     Menu,
     Drops {
@@ -10,12 +25,37 @@ pub enum Job {
         remaining: u8,
     },
     List,
+    Status,
     Transfer {
         item: Option<String>,
         limit: u32,
         deposit: bool,
     },
     Mine(Mining),
+    Place(Placing),
+    Craft {
+        item: String,
+        count: u16,
+        age: u16,
+    },
+    Smelt(Smelting),
+    Chest(ChestOp),
+    Combat(CombatJob),
+    Eat {
+        age: u16,
+        slot: Option<usize>,
+        start_food: Option<i32>,
+    },
+    Equip {
+        item: Option<String>,
+    },
+    GoTo {
+        pos: Pos,
+        age: u16,
+    },
+    Sleep {
+        age: u16,
+    },
 }
 
 pub enum Step {
@@ -25,22 +65,229 @@ pub enum Step {
 
 fn material(id: &str) -> Option<(f32, &str)> {
     Some(match id {
-        "dirt" | "sand" => (0.5, id),
+        "dirt" | "sand" | "red_sand" | "coarse_dirt" | "rooted_dirt" | "mud" => (0.5, id),
         "grass_block" => (0.6, "dirt"),
-        "gravel" => (0.6, id),
+        "gravel" | "clay" | "snow_block" => (0.6, id),
         "stone" => (1.5, "cobblestone"),
-        "cobblestone" => (2., id),
-        "coal_ore" => (3., "coal"),
-        "iron_ore" => (3., "raw_iron"),
+        "deepslate" => (3.0, "cobbled_deepslate"),
+        "cobblestone" | "cobbled_deepslate" | "andesite" | "diorite" | "granite" | "tuff"
+        | "calcite" | "basalt" | "blackstone" | "end_stone" | "sandstone" => (1.8, id),
+        "netherrack" => (0.4, id),
+        "coal_ore" | "deepslate_coal_ore" => (3.0, "coal"),
+        "copper_ore" | "deepslate_copper_ore" => (3.0, "raw_copper"),
+        "iron_ore" | "deepslate_iron_ore" => (3.0, "raw_iron"),
+        "gold_ore" | "deepslate_gold_ore" => (3.0, "raw_gold"),
+        "redstone_ore" | "deepslate_redstone_ore" => (3.0, "redstone"),
+        "lapis_ore" | "deepslate_lapis_ore" => (3.0, "lapis_lazuli"),
+        "diamond_ore" | "deepslate_diamond_ore" => (3.0, "diamond"),
+        "emerald_ore" | "deepslate_emerald_ore" => (3.0, "emerald"),
+        "nether_quartz_ore" => (3.0, "quartz"),
+        "nether_gold_ore" => (3.0, "gold_nugget"),
+        "obsidian" => (50.0, "obsidian"),
         "oak_log" | "birch_log" | "spruce_log" | "jungle_log" | "acacia_log" | "dark_oak_log"
-        | "cherry_log" | "mangrove_log" | "pale_oak_log" => (2., id),
+        | "cherry_log" | "mangrove_log" | "pale_oak_log" | "bamboo_block" | "crimson_stem"
+        | "warped_stem" | "oak_planks" | "spruce_planks" | "birch_planks" => (2.0, id),
+        "sugar_cane" | "cactus" | "pumpkin" | "hay_block" => (0.8, id),
+        "melon" => (1.0, "melon_slice"),
+        "torch" => (0.1, "torch"),
         _ => return None,
     })
 }
+
 fn item_id(raw: &str) -> String {
-    format!("minecraft:{}", raw.trim_start_matches("minecraft:"))
+    format!(
+        "minecraft:{}",
+        raw.trim().to_ascii_lowercase().trim_start_matches("minecraft:")
+    )
 }
+
+fn clean_name(id: &str) -> String {
+    id.trim_start_matches("minecraft:").replace('_', " ")
+}
+
+fn new_mining(kind: &str, count: u32) -> Result<Job, &'static str> {
+    let raw = kind.trim_start_matches("minecraft:");
+    let resolved = match raw {
+        "wood" | "log" | "logs" | "tree" => "oak_log",
+        "cobble" => "cobblestone",
+        "coal" => "coal_ore",
+        "iron" => "iron_ore",
+        "gold" => "gold_ore",
+        "diamond" => "diamond_ore",
+        "copper" => "copper_ore",
+        _ => raw,
+    };
+    let Some((hardness, drop)) = material(resolved) else {
+        return Err("Try mine dirt 2, mine oak_log 3 or mine stone 3. Use 1–16 blocks.");
+    };
+    Ok(Job::Mine(Mining {
+        block: item_id(resolved),
+        drop: item_id(drop),
+        hardness,
+        count,
+        done: 0,
+        target: None,
+        age: 0,
+        breaking: None,
+        collecting: false,
+        before: 0,
+        received: 0,
+    }))
+}
+
 impl Job {
+    pub fn from_mine(block: &str, count: u16) -> Result<Self, &'static str> {
+        if !(1..=32).contains(&count) {
+            return Err("Mine between 1 and 32 blocks at a time.");
+        }
+        new_mining(block, u32::from(count))
+    }
+
+    pub fn place(block: &str, count: u16) -> Self {
+        Self::Place(Placing {
+            block: Some(item_id(block)),
+            targets: Vec::new(),
+            explicit_line: count.clamp(1, 32),
+            index: 0,
+            done: 0,
+            age: 0,
+            label: format!("placing {}", clean_name(block)),
+        })
+    }
+
+    pub fn build(structure: &str) -> Self {
+        Self::Place(Placing {
+            block: None,
+            targets: Vec::new(),
+            explicit_line: 0,
+            index: 0,
+            done: 0,
+            age: 0,
+            label: structure.trim().to_ascii_lowercase(),
+        })
+    }
+
+    pub fn craft(item: &str, count: u16) -> Self {
+        Self::Craft {
+            item: item_id(item),
+            count: count.clamp(1, 64),
+            age: 0,
+        }
+    }
+
+    pub fn smelt(item: &str, count: u16) -> Self {
+        Self::Smelt(Smelting {
+            item: item_id(item),
+            count: count.clamp(1, 64),
+            age: 0,
+            furnace: None,
+            loaded: false,
+            collected: 0,
+        })
+    }
+
+    pub fn chest(mode: &str, item: &str, count: u16) -> Self {
+        let mode = if mode == "take" {
+            ChestMode::Take
+        } else {
+            ChestMode::Store
+        };
+        Self::Chest(ChestOp {
+            mode,
+            item: (!item.trim().is_empty()).then(|| item_id(item)),
+            limit: u32::from(count.max(1)),
+            age: 0,
+        })
+    }
+
+    pub fn combat_defend() -> Self {
+        Self::Combat(CombatJob {
+            mode: CombatMode::Defend,
+            target_kind: None,
+            kills: 0,
+            age: 0,
+            cooldown: 0,
+        })
+    }
+
+    pub fn combat_attack(mob: String) -> Self {
+        Self::Combat(CombatJob {
+            mode: CombatMode::Attack,
+            target_kind: (!mob.trim().is_empty()).then(|| item_id(&mob)),
+            kills: 0,
+            age: 0,
+            cooldown: 0,
+        })
+    }
+
+    pub fn combat_hunt(mob: String) -> Self {
+        Self::Combat(CombatJob {
+            mode: CombatMode::Hunt,
+            target_kind: (!mob.trim().is_empty()).then(|| item_id(&mob)),
+            kills: 0,
+            age: 0,
+            cooldown: 0,
+        })
+    }
+
+    pub fn eat() -> Self {
+        Self::Eat {
+            age: 0,
+            slot: None,
+            start_food: None,
+        }
+    }
+
+    pub fn equip(item: &str) -> Self {
+        Self::Equip {
+            item: (!item.trim().is_empty()).then(|| item_id(item)),
+        }
+    }
+
+    pub fn goto(pos: Pos) -> Self {
+        Self::GoTo { pos, age: 0 }
+    }
+
+    pub fn sleep() -> Self {
+        Self::Sleep { age: 0 }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Menu => "showing inventory".into(),
+            Self::Drops { .. } => "collecting drops".into(),
+            Self::List => "listing inventory".into(),
+            Self::Status => "checking status".into(),
+            Self::Transfer { deposit: true, .. } => "receiving items".into(),
+            Self::Transfer { deposit: false, .. } => "giving items".into(),
+            Self::Mine(m) => format!("mining {}", clean_name(&m.block)),
+            Self::Place(p) => format!("building {}", clean_name(&p.label)),
+            Self::Craft { item, .. } => format!("crafting {}", clean_name(item)),
+            Self::Smelt(s) => format!("smelting {}", clean_name(&s.item)),
+            Self::Chest(c) => match c.mode {
+                ChestMode::Store => "storing items in chest".into(),
+                ChestMode::Take => "taking items from chest".into(),
+            },
+            Self::Combat(c) => match c.mode {
+                CombatMode::Defend => "defending you".into(),
+                CombatMode::Attack => "attacking hostiles".into(),
+                CombatMode::Hunt => "hunting food".into(),
+            },
+            Self::Eat { .. } => "eating".into(),
+            Self::Equip { .. } => "equipping gear".into(),
+            Self::GoTo { pos, .. } => format!("going to {} {} {}", pos[0], pos[1], pos[2]),
+            Self::Sleep { .. } => "finding a bed".into(),
+        }
+    }
+
+    fn max_owner_distance(&self) -> f64 {
+        match self {
+            Self::Menu | Self::Transfer { .. } => 8.0,
+            Self::GoTo { .. } | Self::Combat(_) | Self::Mine(_) | Self::Place(_) => 48.0,
+            _ => 24.0,
+        }
+    }
+
     pub fn parse(text: &str) -> Option<Result<Self, &'static str>> {
         let text = text
             .trim()
@@ -54,6 +301,16 @@ impl Job {
                 remaining: 100,
             }),
             ["inventory"] | ["show", "inventory"] => Ok(Self::List),
+            ["status"] => Ok(Self::Status),
+            ["eat"] | ["eat", "food"] => Ok(Self::eat()),
+            ["sleep"] | ["go", "to", "sleep"] => Ok(Self::sleep()),
+            ["defend"] | ["defend", "me"] | ["guard"] => Ok(Self::combat_defend()),
+            ["equip"] => Ok(Self::equip("")),
+            ["equip", item] => Ok(Self::equip(item)),
+            ["hunt"] => Ok(Self::combat_hunt(String::new())),
+            ["hunt", mob] => Ok(Self::combat_hunt((*mob).into())),
+            ["attack"] => Ok(Self::combat_attack(String::new())),
+            ["attack", mob] => Ok(Self::combat_attack((*mob).into())),
             ["give", "all"] | ["give", "me", "everything"] => Ok(Self::Transfer {
                 item: None,
                 limit: u32::MAX,
@@ -66,6 +323,28 @@ impl Job {
                     deposit: *verb == "deposit",
                 })
             }
+            ["place", block] => Ok(Self::place(block, 1)),
+            ["place", block, count] if amount(count, 32).is_some() => {
+                Ok(Self::place(block, amount(count, 32).unwrap() as u16))
+            }
+            ["build", structure @ ("shelter" | "hut" | "pillar" | "bridge" | "wall" | "platform" | "staircase" | "torch")] => {
+                Ok(Self::build(structure))
+            }
+            ["craft", item] => Ok(Self::craft(item, 1)),
+            ["craft", item, count] if amount(count, 64).is_some() => {
+                Ok(Self::craft(item, amount(count, 64).unwrap() as u16))
+            }
+            ["smelt", item] => Ok(Self::smelt(item, 1)),
+            ["smelt", item, count] if amount(count, 64).is_some() => {
+                Ok(Self::smelt(item, amount(count, 64).unwrap() as u16))
+            }
+            ["goto" | "go", x, y, z] => {
+                if let (Ok(x), Ok(y), Ok(z)) = (x.parse(), y.parse(), z.parse()) {
+                    Ok(Self::goto([x, y, z]))
+                } else {
+                    Err("Use coordinates like: goto 10 64 -20")
+                }
+            }
             ["mine" | "collect" | "break", tail @ ..] => {
                 let (kind, n) = match tail {
                     [kind] => (*kind, Some(1)),
@@ -73,27 +352,15 @@ impl Job {
                     [kind, n] => (*kind, amount(n, 16)),
                     _ => ("", None),
                 };
-                let kind = kind.trim_start_matches("minecraft:");
-                match (material(kind), n) {
-                    (Some((hardness, drop)), Some(count)) => Ok(Self::Mine(Mining {
-                        block: item_id(kind),
-                        drop: item_id(drop),
-                        hardness,
-                        count,
-                        done: 0,
-                        target: None,
-                        age: 0,
-                        breaking: None,
-                        collecting: false,
-                        before: 0,
-                        received: 0,
-                    })),
-                    _ => Err("Try mine dirt 2, mine oak_log 1 or mine stone 3. Use 1–16 blocks."),
+                match n {
+                    Some(count) => new_mining(kind, count),
+                    None => Err("Try mine dirt 2, mine oak_log 1 or mine stone 3. Use 1–16 blocks."),
                 }
             }
             _ => return None,
         })
     }
+
     pub fn tick(
         &mut self,
         host: &mut dyn ServerHost,
@@ -101,7 +368,7 @@ impl Job {
         bot: PlayerRef,
         level: LevelRef,
     ) -> Step {
-        if !near(host, owner, bot.entity(), 16.) {
+        if !near(host, owner, bot.entity(), self.max_owner_distance()) {
             return Step::Done("Task stopped. You are too far away.".into());
         }
         let result = match self {
@@ -117,7 +384,6 @@ impl Job {
                     .map(|(_, s)| s.count())
                     .sum::<u32>();
                 let gained = count.saturating_sub(*start.get_or_insert(count));
-                // Aim for the item itself and let vanilla enforce pickup delay and ownership.
                 let closest = level
                     .entities_in(host, feet.map(|n| n - 8.), feet.map(|n| n + 8.))
                     .unwrap_or_default()
@@ -148,8 +414,22 @@ impl Job {
                 return Step::Done(format!("Collected {gained} item(s).{note}"));
             }
             Self::Mine(m) => return m.tick(host, level, bot),
+            Self::Place(p) => return p.tick(host, owner, level, bot),
+            Self::Craft { item, count, age } => return tick_craft(host, level, bot, item, *count, age),
+            Self::Smelt(s) => return s.tick(host, level, bot),
+            Self::Chest(c) => return c.tick(host, level, bot),
+            Self::Combat(c) => return c.tick(host, owner, level, bot),
+            Self::Eat {
+                age,
+                slot,
+                start_food,
+            } => return tick_eat(host, bot, age, slot, start_food),
+            Self::Equip { item } => Ok(run_equip(host, bot, item.as_deref())),
+            Self::GoTo { pos, age } => return tick_goto(host, owner, bot, *pos, age),
+            Self::Sleep { age } => return tick_sleep(host, level, bot, age),
             Self::Menu => open(host, owner, bot),
             Self::List => Ok(summary(host, bot)),
+            Self::Status => Ok(status_report(host, owner, bot)),
             Self::Transfer {
                 item,
                 limit,
@@ -167,8 +447,9 @@ impl Job {
         Step::Done(result.unwrap_or_else(str::to_owned))
     }
 }
+
 fn summary(host: &dyn ServerHost, bot: PlayerRef) -> String {
-    let mut totals = std::collections::BTreeMap::new();
+    let mut totals = BTreeMap::new();
     let Some(stacks) = bot.inventory_slots(host) else {
         return "Inventory unavailable.".into();
     };
@@ -183,13 +464,38 @@ fn summary(host: &dyn ServerHost, bot: PlayerRef) -> String {
     let mut parts = totals
         .iter()
         .take(12)
-        .map(|(k, v)| format!("{v} {}", k.trim_start_matches("minecraft:")))
+        .map(|(k, v)| format!("{v} {}", clean_name(k)))
         .collect::<Vec<_>>();
     if totals.len() > 12 {
         parts.push("…".into());
     }
     format!("Carrying {}", parts.join(", "))
 }
+
+fn status_report(host: &dyn ServerHost, owner: PlayerRef, bot: PlayerRef) -> String {
+    let hp = host
+        .living(bot.entity())
+        .and_then(|l| Some((l.health(host)?, l.max_health(host)?)))
+        .map(|(h, m)| format!("{:.1}/{:.0} HP", h, m))
+        .unwrap_or_else(|| "unknown HP".into());
+    let food = bot
+        .food(host)
+        .map(|f| format!("{}/20 food", f.level))
+        .unwrap_or_else(|| "unknown food".into());
+    let pos = bot
+        .entity()
+        .position(host)
+        .map(|p| format!("{}, {}, {}", p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32))
+        .unwrap_or_else(|| "unknown pos".into());
+    let gm = if bot.is_creative(host) == Some(true) {
+        "creative"
+    } else {
+        "survival"
+    };
+    let mode = crate::player_bot::mode_label(owner.uuid());
+    format!("Status: {hp}, {food}, mode {mode} ({gm}), at ({pos}). {}", summary(host, bot))
+}
+
 fn open(
     host: &mut dyn ServerHost,
     owner: PlayerRef,
@@ -221,6 +527,7 @@ fn open(
     }
     Ok("Opened PlayerTwo's inventory. The first row is the hotbar.".into())
 }
+
 fn transfer(
     host: &mut dyn ServerHost,
     from: PlayerRef,
@@ -262,6 +569,137 @@ fn transfer(
     })
 }
 
+/// Ensures `src_slot` (0..36) is moved to hotbar slot `0..9` and selected.
+fn select_slot_to_hotbar(
+    host: &mut dyn ServerHost,
+    bot: PlayerRef,
+    src_slot: u32,
+) -> Option<usize> {
+    if src_slot < 9 {
+        let s = src_slot as usize;
+        bot.set_selected_slot(host, s);
+        return Some(s);
+    }
+    let slots = bot.inventory_slots(host)?;
+    let dst_slot = (0u32..9)
+        .find(|i| !slots.iter().any(|(s, _)| s == i))
+        .unwrap_or(8);
+    let player = bot.uuid();
+    let swapped = host
+        .transaction(|host, tx| {
+            let src = ItemPlace::PlayerSlot {
+                player,
+                slot: src_slot as i32,
+            };
+            let dst = ItemPlace::PlayerSlot {
+                player,
+                slot: dst_slot as i32,
+            };
+            let src_res = src.resource(host).ok_or(())?;
+            let src_amt = src.amount(host);
+            let dst_old = dst.resource(host).map(|r| (r, dst.amount(host)));
+            if let Some((ref dr, da)) = dst_old {
+                if dst.extract(host, tx, dr, da) != da {
+                    return Err(());
+                }
+            }
+            if src.extract(host, tx, &src_res, src_amt) != src_amt {
+                return Err(());
+            }
+            if dst.insert(host, tx, &src_res, src_amt) != src_amt {
+                return Err(());
+            }
+            if let Some((dr, da)) = dst_old {
+                if src.insert(host, tx, &dr, da) != da {
+                    return Err(());
+                }
+            }
+            Ok::<_, ()>(())
+        })
+        .is_ok();
+    if swapped {
+        let s = dst_slot as usize;
+        bot.set_selected_slot(host, s);
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn ensure_creative_hotbar(host: &mut dyn ServerHost, bot: PlayerRef, id: &str) -> Option<usize> {
+    let slots = bot.inventory_slots(host)?;
+    if let Some((slot, _)) = slots.iter().find(|(_, s)| s.item().id(host) == id) {
+        return select_slot_to_hotbar(host, bot, *slot);
+    }
+    if bot.is_creative(host) != Some(true) {
+        return None;
+    }
+    let key = Identifier::parse(id).ok().and_then(|k| host.item_key(&k))?;
+    let resource = ItemResource::of(&ItemStack::of(key));
+    let dst_slot = (0u32..9)
+        .find(|i| !slots.iter().any(|(s, _)| s == i))
+        .unwrap_or(8);
+    let place = ItemPlace::PlayerSlot {
+        player: bot.uuid(),
+        slot: dst_slot as i32,
+    };
+    let ok = host
+        .transaction(|host, tx| {
+            if let Some(old) = place.resource(host) {
+                let amt = place.amount(host);
+                if place.extract(host, tx, &old, amt) != amt {
+                    return Err(());
+                }
+            }
+            if place.insert(host, tx, &resource, 16) == 0 {
+                return Err(());
+            }
+            Ok::<_, ()>(())
+        })
+        .is_ok();
+    if ok {
+        let s = dst_slot as usize;
+        bot.set_selected_slot(host, s);
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn nearest_block<F>(
+    host: &dyn ServerHost,
+    level: LevelRef,
+    center_pos: [f64; 3],
+    radius: i32,
+    dy_range: std::ops::RangeInclusive<i32>,
+    mut predicate: F,
+) -> Option<(Pos, String)>
+where
+    F: FnMut(&str) -> bool,
+{
+    let [cx, cy, cz] = center_pos.map(|v| v.floor() as i32);
+    let mut candidates = Vec::new();
+    for dy in dy_range {
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                if dx * dx + dz * dz > radius * radius {
+                    continue;
+                }
+                let p = [cx + dx, cy + dy, cz + dz];
+                let Some(state) = level.block_state(host, p) else {
+                    continue;
+                };
+                let id = state.block().id(host);
+                if predicate(&id) {
+                    candidates.push((p, id));
+                }
+            }
+        }
+    }
+    candidates.sort_by_key(|(p, _)| (squared_distance(center_pos, center(*p)) * 100.0) as u32);
+    candidates.into_iter().next()
+}
+
 pub struct Mining {
     block: String,
     drop: String,
@@ -275,13 +713,35 @@ pub struct Mining {
     before: u32,
     received: u32,
 }
+
 fn center(p: Pos) -> [f64; 3] {
     p.map(|v| v as f64 + 0.5)
 }
+
 fn visible(host: &dyn ServerHost, level: LevelRef, eye: [f64; 3], pos: Pos) -> Option<u8> {
     let hit = level.clip(host, eye, center(pos), ClipBlock::Collider, ClipFluid::None)?;
     (!hit.miss && !hit.inside && !hit.world_border && hit.block == pos).then_some(hit.face as u8)
 }
+
+fn is_exposed(host: &dyn ServerHost, level: LevelRef, pos: Pos) -> bool {
+    const DIRS: [Pos; 6] = [
+        [0, 1, 0],
+        [0, -1, 0],
+        [0, 0, 1],
+        [0, 0, -1],
+        [1, 0, 0],
+        [-1, 0, 0],
+    ];
+    DIRS.into_iter().any(|[dx, dy, dz]| {
+        level
+            .block_state(host, [pos[0] + dx, pos[1] + dy, pos[2] + dz])
+            .is_some_and(|s| {
+                let id = s.block().id(host);
+                id.ends_with(":air") || id == "minecraft:water" || id == "minecraft:short_grass"
+            })
+    })
+}
+
 impl Mining {
     fn find(
         &self,
@@ -292,12 +752,11 @@ impl Mining {
     ) -> Option<Pos> {
         let [x, y, z] = feet.map(|v| v.floor() as i32);
         let mut candidates = vec![];
-        // Search a short horizontal radius. Never dig out the floor or tunnel through a wall.
-        for dy in 0..=2 {
-            for dx in -6..=6 {
-                for dz in -6..=6 {
+        for dy in -2..=6 {
+            for dx in -12..=12 {
+                for dz in -12..=12 {
                     let p = [x + dx, y + dy, z + dz];
-                    if dx * dx + dz * dz <= 36
+                    if dx * dx + dz * dz <= 144
                         && level
                             .block_state(host, p)
                             .is_some_and(|s| s.block().id(host) == self.block)
@@ -309,9 +768,12 @@ impl Mining {
         }
         candidates.sort_by_key(|&p| (squared_distance(feet, center(p)) * 100.) as u32);
         candidates
-            .into_iter()
+            .iter()
+            .copied()
             .find(|&p| visible(host, level, eye, p).is_some())
+            .or_else(|| candidates.into_iter().find(|&p| is_exposed(host, level, p)))
     }
+
     fn total(&self, host: &dyn ServerHost, bot: PlayerRef) -> u32 {
         bot.inventory_slots(host)
             .unwrap_or_default()
@@ -320,16 +782,18 @@ impl Mining {
             .map(|(_, s)| s.count())
             .sum()
     }
+
     fn finish(&self, reason: &str) -> Step {
         Step::Done(format!(
             "Broke {} of {}. Collected {} {}. {}",
             self.done,
             self.count,
             self.received,
-            self.drop.trim_start_matches("minecraft:"),
+            clean_name(&self.drop),
             reason
         ))
     }
+
     fn tick(&mut self, host: &mut dyn ServerHost, level: LevelRef, bot: PlayerRef) -> Step {
         let Some((feet, eye)) = bot
             .entity()
@@ -339,7 +803,7 @@ impl Mining {
             return self.finish("PlayerTwo unavailable.");
         };
         self.age += 1;
-        if self.age > 100 {
+        if self.age > 180 {
             return self.finish("Timed out or blocked.");
         }
         if self.target.is_none() {
@@ -349,6 +813,7 @@ impl Mining {
         let Some(pos) = self.target else {
             return self.finish("No more exposed matching blocks nearby.");
         };
+        let creative = bot.is_creative(host) == Some(true);
         let [x, y, z] = pos;
         if !self.collecting {
             let Some(state) = level.block_state(host, pos) else {
@@ -359,12 +824,22 @@ impl Mining {
                     return self.finish("Target changed.");
                 }
                 self.done += 1;
+                if creative {
+                    if self.done >= self.count {
+                        return Step::Done(format!(
+                            "Broke {} {} in creative mode.",
+                            self.done,
+                            clean_name(&self.block)
+                        ));
+                    }
+                    self.target = None;
+                    self.breaking = None;
+                    self.age = 0;
+                    return Step::Control("false 0 0 0".into());
+                }
                 self.collecting = true;
                 self.age = 0;
             } else {
-                let Some(face) = visible(host, level, eye, pos) else {
-                    return self.finish("Target obstructed.");
-                };
                 if squared_distance(eye, center(pos)) > 4.3 * 4.3 {
                     if self.breaking.is_some() {
                         return self.finish("Out of reach.");
@@ -372,37 +847,42 @@ impl Mining {
                     return Step::Control(format!(
                         "true {} {} {}",
                         x as f64 + 0.5,
-                        feet[1],
+                        y as f64,
                         z as f64 + 0.5
                     ));
                 }
+                let face = visible(host, level, eye, pos).unwrap_or(1);
                 if self.breaking.is_none() {
                     let Some(slots) = bot.inventory_slots(host) else {
                         return self.finish("Inventory unavailable.");
                     };
-                    if slots.iter().filter(|(i, _)| *i < 36).count() >= 36
+                    if !creative
+                        && slots.iter().filter(|(i, _)| *i < 36).count() >= 36
                         && !slots.iter().any(|(i, s)| {
                             *i < 36 && s.item().id(host) == self.drop && s.count() < 64
                         })
                     {
                         return self.finish("Inventory full.");
                     }
-                    // Avoid damaging the equipped tool on hand-mineable blocks.
                     let free = (0..9).find(|slot| !slots.iter().any(|(i, _)| *i == *slot));
-                    let mut best = (1., free.map(|i| i as usize));
+                    let mut best = (1., free);
                     for (i, s) in slots.iter().filter(|(i, _)| *i < 9) {
                         let speed = level.block_break_speed(host, pos, Some(s)).unwrap_or(1.);
                         if speed > best.0 {
-                            best = (speed, Some(*i as usize));
+                            best = (speed, Some(*i));
                         }
                     }
                     if let Some(i) = best.1 {
-                        bot.set_selected_slot(host, i);
+                        bot.set_selected_slot(host, i as usize);
                     }
-                    if bot.has_correct_tool_for_drops(host, state) != Some(true) {
+                    if !creative && bot.has_correct_tool_for_drops(host, state) != Some(true) {
                         return self.finish("Put a suitable tool in PlayerTwo's hotbar.");
                     }
-                    let ticks = (self.hardness * 30. / best.0).ceil() as u16 + 2;
+                    let ticks = if creative {
+                        1
+                    } else {
+                        (self.hardness * 30. / best.0).ceil() as u16 + 2
+                    };
                     self.breaking = Some((face, ticks));
                     self.age = 0;
                 }
@@ -439,6 +919,1078 @@ impl Mining {
     }
 }
 
+pub struct Placing {
+    block: Option<String>,
+    targets: Vec<(Pos, &'static str)>,
+    explicit_line: u16,
+    index: usize,
+    done: u16,
+    age: u16,
+    label: String,
+}
+
+fn replaceable_block(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:air"
+            | "minecraft:cave_air"
+            | "minecraft:void_air"
+            | "minecraft:water"
+            | "minecraft:short_grass"
+            | "minecraft:tall_grass"
+            | "minecraft:fern"
+            | "minecraft:dead_bush"
+            | "minecraft:snow"
+    )
+}
+
+fn find_support(host: &dyn ServerHost, level: LevelRef, pos: Pos) -> Option<(Pos, i32)> {
+    // Support neighbor offset -> Minecraft Direction face index on that support block.
+    const FACES: [(Pos, i32); 6] = [
+        ([0, -1, 0], 1), // click Top (+Y) of block below
+        ([0, 0, 1], 2),  // click North (-Z) of block south
+        ([0, 0, -1], 3), // click South (+Z) of block north
+        ([1, 0, 0], 4),  // click West (-X) of block east
+        ([-1, 0, 0], 5), // click East (+X) of block west
+        ([0, 1, 0], 0),  // click Bottom (-Y) of block above
+    ];
+    for ([dx, dy, dz], face) in FACES {
+        let support = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
+        let Some(state) = level.block_state(host, support) else {
+            continue;
+        };
+        if !replaceable_block(&state.block().id(host)) {
+            return Some((support, face));
+        }
+    }
+    None
+}
+
+fn blueprint(origin: Pos, structure: &str) -> Vec<(Pos, &'static str)> {
+    let [ox, oy, oz] = origin;
+    let mut plan = Vec::new();
+    match structure {
+        "torch" => plan.push(([ox, oy, oz], "minecraft:torch")),
+        "pillar" => {
+            for dy in 0..4 {
+                plan.push(([ox, oy + dy, oz], "minecraft:cobblestone"));
+            }
+        }
+        "wall" => {
+            for dy in 0..3 {
+                for dx in -2..=2 {
+                    plan.push(([ox + dx, oy + dy, oz], "minecraft:cobblestone"));
+                }
+            }
+        }
+        "platform" => {
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    plan.push(([ox + dx, oy, oz + dz], "minecraft:oak_planks"));
+                }
+            }
+        }
+        "bridge" => {
+            for step in 0..6 {
+                plan.push(([ox + step, oy, oz], "minecraft:oak_planks"));
+            }
+        }
+        "staircase" => {
+            for step in 0..4 {
+                for y in 0..=step {
+                    plan.push(([ox + step, oy + y, oz], "minecraft:cobblestone"));
+                }
+            }
+        }
+        "hut" | "shelter" => {
+            for dy in 0..3 {
+                for dx in -2i32..=2 {
+                    for dz in -2i32..=2 {
+                        let edge = dx.abs() == 2 || dz.abs() == 2;
+                        let door = dz == -2 && dx == 0 && dy < 2;
+                        if edge && !door {
+                            let mat = if dy == 0 {
+                                "minecraft:cobblestone"
+                            } else {
+                                "minecraft:oak_planks"
+                            };
+                            plan.push(([ox + dx, oy + dy, oz + dz], mat));
+                        }
+                    }
+                }
+            }
+            for dx in -2..=2 {
+                for dz in -2..=2 {
+                    plan.push(([ox + dx, oy + 3, oz + dz], "minecraft:oak_planks"));
+                }
+            }
+        }
+        _ => {}
+    }
+    plan
+}
+
+fn pick_building_block(
+    host: &mut dyn ServerHost,
+    bot: PlayerRef,
+    preferred: &str,
+) -> Option<usize> {
+    if let Some(slot) = ensure_creative_hotbar(host, bot, preferred) {
+        return Some(slot);
+    }
+    const FALLBACKS: [&str; 6] = [
+        "minecraft:cobblestone",
+        "minecraft:oak_planks",
+        "minecraft:spruce_planks",
+        "minecraft:birch_planks",
+        "minecraft:dirt",
+        "minecraft:stone",
+    ];
+    let slots = bot.inventory_slots(host)?;
+    for id in FALLBACKS {
+        if let Some((slot, _)) = slots.iter().find(|(_, s)| s.item().id(host) == id) {
+            return select_slot_to_hotbar(host, bot, *slot);
+        }
+    }
+    None
+}
+
+impl Placing {
+    fn init_targets(&mut self, host: &dyn ServerHost, owner: PlayerRef, bot: PlayerRef) {
+        if !self.targets.is_empty() {
+            return;
+        }
+        let base = bot
+            .entity()
+            .position(host)
+            .or_else(|| owner.entity().position(host))
+            .unwrap_or([0.0, 64.0, 0.0]);
+        let anchor = [
+            base[0].floor() as i32 + 2,
+            base[1].floor() as i32,
+            base[2].floor() as i32 + 2,
+        ];
+        if let Some(ref block) = self.block {
+            let static_id: &'static str = match block.as_str() {
+                "minecraft:torch" => "minecraft:torch",
+                "minecraft:oak_planks" => "minecraft:oak_planks",
+                "minecraft:dirt" => "minecraft:dirt",
+                _ => "minecraft:cobblestone",
+            };
+            let _ = static_id;
+            for i in 0..i32::from(self.explicit_line) {
+                self.targets.push(([anchor[0] + i, anchor[1], anchor[2]], ""));
+            }
+        } else {
+            self.targets = blueprint(anchor, &self.label);
+        }
+    }
+
+    fn tick(
+        &mut self,
+        host: &mut dyn ServerHost,
+        owner: PlayerRef,
+        level: LevelRef,
+        bot: PlayerRef,
+    ) -> Step {
+        self.init_targets(host, owner, bot);
+        if self.targets.is_empty() {
+            return Step::Done(format!("Unknown build structure '{}'.", self.label));
+        }
+        self.age += 1;
+        if self.age > 240 {
+            return Step::Done(format!("Placed {} block(s) for {}.", self.done, self.label));
+        }
+        let Some((feet, eye)) = bot
+            .entity()
+            .position(host)
+            .zip(bot.entity().eye_position(host))
+        else {
+            return Step::Done("PlayerTwo unavailable.".into());
+        };
+        while let Some(&(pos, default_mat)) = self.targets.get(self.index) {
+            let Some(state) = level.block_state(host, pos) else {
+                return Step::Done("Chunk unavailable.".into());
+            };
+            if !replaceable_block(&state.block().id(host)) {
+                self.done += 1;
+                self.index += 1;
+                continue;
+            }
+            let bot_block = feet.map(|v| v.floor() as i32);
+            if pos == bot_block || pos == [bot_block[0], bot_block[1] + 1, bot_block[2]] {
+                return Step::Control(format!(
+                    "true {} {} {}",
+                    pos[0] as f64 + 2.5,
+                    pos[1] as f64,
+                    pos[2] as f64 + 0.5
+                ));
+            }
+            if squared_distance(eye, center(pos)) > 4.2 * 4.2 {
+                return Step::Control(format!(
+                    "true {} {} {}",
+                    pos[0] as f64 - 1.5,
+                    pos[1] as f64,
+                    pos[2] as f64
+                ));
+            }
+            let desired = self.block.as_deref().unwrap_or(default_mat);
+            let Some(slot) = (if self.block.is_some() {
+                ensure_creative_hotbar(host, bot, desired)
+            } else {
+                pick_building_block(host, bot, desired)
+            }) else {
+                return Step::Done(format!(
+                    "Placed {} block(s); out of {}.",
+                    self.done,
+                    clean_name(desired)
+                ));
+            };
+            let Some((support, face)) = find_support(host, level, pos) else {
+                self.index += 1;
+                continue;
+            };
+            if let Some(living) = host.living(bot.entity()) {
+                living.swing(host, Hand::Main, true);
+            }
+            return Step::Control(format!(
+                "place {} {} {} {} {}",
+                slot, support[0], support[1], support[2], face
+            ));
+        }
+        Step::Done(format!("Finished {} ({} blocks placed).", self.label, self.done))
+    }
+}
+
+fn crafting_requires_table(recipe: &Recipe) -> bool {
+    if let Some(pattern) = recipe.json.get("pattern").and_then(|v| v.as_array()) {
+        let height = pattern.len();
+        let width = pattern
+            .iter()
+            .filter_map(|r| r.as_str())
+            .map(|r| r.chars().count())
+            .max()
+            .unwrap_or(0);
+        width > 2 || height > 2
+    } else {
+        recipe.ingredients.len() > 4
+    }
+}
+
+fn tick_craft(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    bot: PlayerRef,
+    item: &str,
+    count: u16,
+    age: &mut u16,
+) -> Step {
+    *age += 1;
+    if *age > 80 {
+        return Step::Done("Timed out trying to reach crafting table.".into());
+    }
+    let recipes = host.recipes_of_type("minecraft:crafting");
+    let matching: Vec<_> = recipes
+        .iter()
+        .filter(|r| {
+            r.results
+                .first()
+                .is_some_and(|res| res.item().id(host) == item)
+                && !r.ingredients.is_empty()
+        })
+        .cloned()
+        .collect();
+    if matching.is_empty() {
+        return Step::Done(format!("No crafting recipe found for {}.", clean_name(item)));
+    }
+    let Some(feet) = bot.entity().position(host) else {
+        return Step::Done("Missing position.".into());
+    };
+    let mut selected_recipe = None;
+    for recipe in &matching {
+        let Some(slots) = bot.inventory_slots(host) else {
+            return Step::Done("Inventory unavailable.".into());
+        };
+        let mut available: Vec<(u32, ItemStack, u32)> = slots
+            .into_iter()
+            .filter(|(s, _)| *s < 36)
+            .map(|(s, st)| (s, st.clone(), st.count()))
+            .collect();
+        let mut fits = true;
+        for ing in &recipe.ingredients {
+            if let Some((_, _, rem)) = available
+                .iter_mut()
+                .find(|(_, st, rem)| *rem > 0 && ing.test(host, st))
+            {
+                *rem -= 1;
+            } else {
+                fits = false;
+                break;
+            }
+        }
+        if fits {
+            selected_recipe = Some(recipe.clone());
+            break;
+        }
+    }
+    let Some(recipe) = selected_recipe else {
+        return Step::Done(format!(
+            "Missing ingredients in PlayerTwo's inventory to craft {}.",
+            clean_name(item)
+        ));
+    };
+    if crafting_requires_table(&recipe) {
+        let Some((table_pos, _)) = nearest_block(host, level, feet, 12, -2..=4, |id| {
+            id == "minecraft:crafting_table"
+        }) else {
+            return Step::Done("I need a crafting table nearby for that recipe.".into());
+        };
+        if squared_distance(feet, center(table_pos)) > 4.2 * 4.2 {
+            return Step::Control(format!(
+                "true {} {} {}",
+                table_pos[0] as f64 + 0.5,
+                table_pos[1] as f64,
+                table_pos[2] as f64 + 0.5
+            ));
+        }
+    }
+    let result_stack = &recipe.results[0];
+    let per_craft = result_stack.count().max(1);
+    let desired_crafts = u32::from(count).div_ceil(per_craft).max(1);
+    let result_res = ItemResource::of(result_stack);
+    let Some(inv) = bot.entity().capability(host, &ENTITY_ITEMS, ()) else {
+        return Step::Done("Inventory unavailable.".into());
+    };
+    let crafted = host.transaction(|host, tx| {
+        let mut crafted_total = 0u32;
+        for _ in 0..desired_crafts {
+            let mut picks = Vec::new();
+            let mut reserved: [u32; 36] = [0; 36];
+            let mut ok = true;
+            for ing in &recipe.ingredients {
+                let mut found = None;
+                for slot in 0..36 {
+                    let Some(r) = inv.resource(host, slot) else {
+                        continue;
+                    };
+                    let amt = inv.amount(host, slot);
+                    if amt <= reserved[slot] {
+                        continue;
+                    }
+                    if let Some(st) = r.to_stack(1)
+                        && ing.test(host, &st)
+                    {
+                        reserved[slot] += 1;
+                        found = Some((slot, r));
+                        break;
+                    }
+                }
+                if let Some(p) = found {
+                    picks.push(p);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            for (slot, r) in picks {
+                if inv.extract(host, tx, slot, &r, 1) != 1 {
+                    return Err("Inventory changed during crafting.");
+                }
+            }
+            let inserted = inv.insert_any(host, tx, &result_res, per_craft);
+            if inserted < per_craft {
+                return Err("Inventory full.");
+            }
+            crafted_total += inserted;
+        }
+        Ok(crafted_total)
+    });
+    match crafted {
+        Ok(0) => Step::Done(format!("Could not craft {}.", clean_name(item))),
+        Ok(n) => Step::Done(format!("Crafted {n} {}.", clean_name(item))),
+        Err(msg) => Step::Done(msg.into()),
+    }
+}
+
+pub struct Smelting {
+    item: String,
+    count: u16,
+    age: u16,
+    furnace: Option<Pos>,
+    loaded: bool,
+    collected: u32,
+}
+
+fn is_fuel_item(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:coal"
+            | "minecraft:charcoal"
+            | "minecraft:coal_block"
+            | "minecraft:blaze_rod"
+            | "minecraft:lava_bucket"
+            | "minecraft:oak_planks"
+            | "minecraft:spruce_planks"
+            | "minecraft:birch_planks"
+            | "minecraft:oak_log"
+            | "minecraft:stick"
+    )
+}
+
+impl Smelting {
+    fn tick(&mut self, host: &mut dyn ServerHost, level: LevelRef, bot: PlayerRef) -> Step {
+        self.age += 1;
+        if self.age > 240 {
+            return Step::Done(format!("Smelted {} item(s).", self.collected));
+        }
+        let Some(feet) = bot.entity().position(host) else {
+            return Step::Done("Missing position.".into());
+        };
+        if self.furnace.is_none() {
+            self.furnace = nearest_block(host, level, feet, 14, -2..=4, |id| {
+                matches!(
+                    id,
+                    "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker"
+                )
+            })
+            .map(|(p, _)| p);
+        }
+        let Some(fpos) = self.furnace else {
+            return Step::Done("No furnace nearby within 14 blocks.".into());
+        };
+        if squared_distance(feet, center(fpos)) > 4.2 * 4.2 {
+            return Step::Control(format!(
+                "true {} {} {}",
+                fpos[0] as f64 + 0.5,
+                fpos[1] as f64,
+                fpos[2] as f64 + 0.5
+            ));
+        }
+        let Some(handler) = level.capability(host, &ITEMS, fpos, None) else {
+            return Step::Done("Furnace inventory unavailable.".into());
+        };
+        let Some(inv) = bot.entity().capability(host, &ENTITY_ITEMS, ()) else {
+            return Step::Done("Inventory unavailable.".into());
+        };
+        if handler.size(host) < 3 {
+            return Step::Done("Furnace slots unavailable.".into());
+        }
+        if !self.loaded {
+            let recipes = host.recipes_of_type("minecraft:smelting");
+            let mut matched_input_slot = None;
+            for slot in 0..36 {
+                let Some(r) = inv.resource(host, slot) else {
+                    continue;
+                };
+                let Some(st) = r.to_stack(1) else {
+                    continue;
+                };
+                let id = st.item().id(host);
+                let ok = recipes.iter().any(|rec| {
+                    let ing_match = rec.ingredients.first().is_some_and(|i| i.test(host, &st));
+                    let out_match = rec
+                        .results
+                        .first()
+                        .is_some_and(|res| res.item().id(host) == self.item);
+                    ing_match && (out_match || id == self.item)
+                });
+                if ok {
+                    matched_input_slot = Some((slot, r, inv.amount(host, slot)));
+                    break;
+                }
+            }
+            let fuel_slot = (0..36).find_map(|slot| {
+                let r = inv.resource(host, slot)?;
+                is_fuel_item(&r.item().id(host)).then(|| (slot, r, inv.amount(host, slot)))
+            });
+            if matched_input_slot.is_none() && handler.amount(host, 2) == 0 {
+                return Step::Done(format!("No smeltable input found for {}.", clean_name(&self.item)));
+            }
+            let _ = host.transaction(|host, tx| {
+                if let Some((slot, r, amt)) = matched_input_slot {
+                    let want = amt.min(u32::from(self.count));
+                    let moved = handler.insert(host, tx, 0, &r, want);
+                    if moved > 0 && inv.extract(host, tx, slot, &r, moved) != moved {
+                        return Err(());
+                    }
+                }
+                if handler.amount(host, 1) == 0
+                    && let Some((fslot, fr, famt)) = fuel_slot
+                {
+                    let want = famt.min(8);
+                    let moved = handler.insert(host, tx, 1, &fr, want);
+                    if moved > 0 && inv.extract(host, tx, fslot, &fr, moved) != moved {
+                        return Err(());
+                    }
+                }
+                Ok::<_, ()>(())
+            });
+            self.loaded = true;
+            self.age = 0;
+        }
+        // Pull any completed output in slot 2
+        if let Some(out_r) = handler.resource(host, 2) {
+            let out_amt = handler.amount(host, 2);
+            if out_amt > 0 {
+                let pulled = host
+                    .transaction(|host, tx| {
+                        let moved = inv.insert_any(host, tx, &out_r, out_amt);
+                        if moved > 0 && handler.extract(host, tx, 2, &out_r, moved) != moved {
+                            return Err(());
+                        }
+                        Ok::<_, ()>(moved)
+                    })
+                    .unwrap_or(0);
+                self.collected += pulled;
+            }
+        }
+        if handler.amount(host, 0) == 0 && self.age > 5 {
+            return Step::Done(format!(
+                "Smelted and collected {} item(s).",
+                self.collected
+            ));
+        }
+        Step::Control("false 0 0 0".into())
+    }
+}
+
+pub struct ChestOp {
+    mode: ChestMode,
+    item: Option<String>,
+    limit: u32,
+    age: u16,
+}
+
+impl ChestOp {
+    fn tick(&mut self, host: &mut dyn ServerHost, level: LevelRef, bot: PlayerRef) -> Step {
+        self.age += 1;
+        if self.age > 80 {
+            return Step::Done("Timed out reaching chest.".into());
+        }
+        let Some(feet) = bot.entity().position(host) else {
+            return Step::Done("Missing position.".into());
+        };
+        let Some((cpos, _)) = nearest_block(host, level, feet, 14, -2..=4, |id| {
+            matches!(
+                id,
+                "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel"
+            )
+        }) else {
+            return Step::Done("No chest or barrel nearby within 14 blocks.".into());
+        };
+        if squared_distance(feet, center(cpos)) > 4.2 * 4.2 {
+            return Step::Control(format!(
+                "true {} {} {}",
+                cpos[0] as f64 + 0.5,
+                cpos[1] as f64,
+                cpos[2] as f64 + 0.5
+            ));
+        }
+        let Some(chest) = level.capability(host, &ITEMS, cpos, None) else {
+            return Step::Done("Chest is locked or unavailable.".into());
+        };
+        let Some(inv) = bot.entity().capability(host, &ENTITY_ITEMS, ()) else {
+            return Step::Done("Inventory unavailable.".into());
+        };
+        let chest_slots = chest.size(host);
+        let moved = host.transaction(|host, tx| {
+            let mut total = 0u32;
+            match self.mode {
+                ChestMode::Store => {
+                    for slot in 0..36 {
+                        let Some(r) = inv.resource(host, slot) else {
+                            continue;
+                        };
+                        if self.item.as_ref().is_some_and(|i| r.item().id(host) != *i) {
+                            continue;
+                        }
+                        let amt = inv.amount(host, slot).min(self.limit - total);
+                        let ins = chest.insert_any(host, tx, &r, amt);
+                        if ins > 0 && inv.extract(host, tx, slot, &r, ins) != ins {
+                            return Err("Inventory changed during chest transfer.");
+                        }
+                        total += ins;
+                        if total >= self.limit {
+                            break;
+                        }
+                    }
+                }
+                ChestMode::Take => {
+                    for slot in 0..chest_slots {
+                        let Some(r) = chest.resource(host, slot) else {
+                            continue;
+                        };
+                        if self.item.as_ref().is_some_and(|i| r.item().id(host) != *i) {
+                            continue;
+                        }
+                        let amt = chest.amount(host, slot).min(self.limit - total);
+                        let ins = inv.insert_any(host, tx, &r, amt);
+                        if ins > 0 && chest.extract(host, tx, slot, &r, ins) != ins {
+                            return Err("Chest changed during transfer.");
+                        }
+                        total += ins;
+                        if total >= self.limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(total)
+        });
+        match moved {
+            Ok(n) => Step::Done(match self.mode {
+                ChestMode::Store => format!("Stored {n} item(s) in the chest."),
+                ChestMode::Take => format!("Took {n} item(s) from the chest."),
+            }),
+            Err(e) => Step::Done(e.into()),
+        }
+    }
+}
+
+fn weapon_score(id: &str) -> u32 {
+    match id {
+        "minecraft:netherite_sword" => 90,
+        "minecraft:diamond_sword" => 80,
+        "minecraft:netherite_axe" => 78,
+        "minecraft:iron_sword" => 70,
+        "minecraft:diamond_axe" => 68,
+        "minecraft:stone_sword" => 60,
+        "minecraft:iron_axe" => 58,
+        "minecraft:wooden_sword" => 50,
+        "minecraft:golden_sword" => 48,
+        "minecraft:stone_axe" => 46,
+        _ => 0,
+    }
+}
+
+fn armor_slot_and_tier(id: &str) -> Option<(i32, u32)> {
+    let tier = if id.contains("netherite_") {
+        6
+    } else if id.contains("diamond_") {
+        5
+    } else if id.contains("iron_") {
+        4
+    } else if id.contains("chainmail_") {
+        3
+    } else if id.contains("golden_") {
+        2
+    } else if id.contains("leather_") {
+        1
+    } else {
+        return None;
+    };
+    let slot = if id.ends_with("_boots") {
+        100
+    } else if id.ends_with("_leggings") {
+        101
+    } else if id.ends_with("_chestplate") {
+        102
+    } else if id.ends_with("_helmet") {
+        103
+    } else {
+        return None;
+    };
+    Some((slot, tier))
+}
+
+fn equip_best_gear(host: &mut dyn ServerHost, bot: PlayerRef) -> usize {
+    let Some(slots) = bot.inventory_slots(host) else {
+        return 0;
+    };
+    let player = bot.uuid();
+    let mut equipped = 0usize;
+    for (src_slot, stack) in &slots {
+        if *src_slot >= 36 {
+            continue;
+        }
+        let id = stack.item().id(host);
+        if let Some((armor_slot, new_tier)) = armor_slot_and_tier(&id) {
+            let current_tier = host
+                .transaction(|host, _tx| {
+                    let existing = ItemPlace::PlayerSlot {
+                        player,
+                        slot: armor_slot,
+                    }
+                    .resource(host)
+                    .and_then(|r| armor_slot_and_tier(&r.item().id(host)))
+                    .map(|(_, t)| t)
+                    .unwrap_or(0);
+                    Ok::<_, ()>(existing)
+                })
+                .unwrap_or(0);
+            if new_tier > current_tier {
+                let swapped = host
+                    .transaction(|host, tx| {
+                        let src = ItemPlace::PlayerSlot {
+                            player,
+                            slot: *src_slot as i32,
+                        };
+                        let dst = ItemPlace::PlayerSlot {
+                            player,
+                            slot: armor_slot,
+                        };
+                        let new_res = src.resource(host).ok_or(())?;
+                        let old_res = dst.resource(host);
+                        if src.extract(host, tx, &new_res, 1) != 1 {
+                            return Err(());
+                        }
+                        if let Some(ref or) = old_res {
+                            if dst.extract(host, tx, or, 1) != 1 {
+                                return Err(());
+                            }
+                        }
+                        if dst.insert(host, tx, &new_res, 1) != 1 {
+                            return Err(());
+                        }
+                        if let Some(or) = old_res {
+                            let _ = src.insert(host, tx, &or, 1);
+                        }
+                        Ok::<_, ()>(())
+                    })
+                    .is_ok();
+                if swapped {
+                    equipped += 1;
+                }
+            }
+        }
+    }
+    if let Some((best_slot, _)) = slots
+        .iter()
+        .filter(|(s, _)| *s < 36)
+        .filter_map(|(s, st)| {
+            let score = weapon_score(&st.item().id(host));
+            (score > 0).then_some((*s, score))
+        })
+        .max_by_key(|(_, score)| *score)
+    {
+        if select_slot_to_hotbar(host, bot, best_slot).is_some() {
+            equipped += 1;
+        }
+    }
+    equipped
+}
+
+fn run_equip(host: &mut dyn ServerHost, bot: PlayerRef, item: Option<&str>) -> String {
+    if let Some(wanted) = item {
+        let Some(slots) = bot.inventory_slots(host) else {
+            return "Inventory unavailable.".into();
+        };
+        let Some((slot, _)) = slots
+            .iter()
+            .find(|(s, st)| *s < 36 && st.item().id(host) == wanted)
+        else {
+            return format!("I don't have {}.", clean_name(wanted));
+        };
+        if let Some((armor_slot, _)) = armor_slot_and_tier(wanted) {
+            let player = bot.uuid();
+            let ok = host
+                .transaction(|host, tx| {
+                    let src = ItemPlace::PlayerSlot {
+                        player,
+                        slot: *slot as i32,
+                    };
+                    let dst = ItemPlace::PlayerSlot {
+                        player,
+                        slot: armor_slot,
+                    };
+                    let res = src.resource(host).ok_or(())?;
+                    let old = dst.resource(host);
+                    if src.extract(host, tx, &res, 1) != 1 {
+                        return Err(());
+                    }
+                    if let Some(ref o) = old {
+                        if dst.extract(host, tx, o, 1) != 1 {
+                            return Err(());
+                        }
+                    }
+                    if dst.insert(host, tx, &res, 1) != 1 {
+                        return Err(());
+                    }
+                    if let Some(o) = old {
+                        let _ = src.insert(host, tx, &o, 1);
+                    }
+                    Ok::<_, ()>(())
+                })
+                .is_ok();
+            return if ok {
+                format!("Equipped {}.", clean_name(wanted))
+            } else {
+                format!("Could not equip {}.", clean_name(wanted))
+            };
+        }
+        return if select_slot_to_hotbar(host, bot, *slot).is_some() {
+            format!("Equipped {}.", clean_name(wanted))
+        } else {
+            "Could not move item to hotbar.".into()
+        };
+    }
+    let count = equip_best_gear(host, bot);
+    if count > 0 {
+        format!("Equipped best gear ({count} update(s)).")
+    } else {
+        "No armor or weapons found to equip.".into()
+    }
+}
+
+fn is_edible(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft:cooked_beef"
+            | "minecraft:cooked_porkchop"
+            | "minecraft:cooked_mutton"
+            | "minecraft:cooked_chicken"
+            | "minecraft:cooked_salmon"
+            | "minecraft:cooked_cod"
+            | "minecraft:bread"
+            | "minecraft:baked_potato"
+            | "minecraft:golden_carrot"
+            | "minecraft:apple"
+            | "minecraft:golden_apple"
+            | "minecraft:sweet_berries"
+            | "minecraft:melon_slice"
+            | "minecraft:carrot"
+            | "minecraft:pumpkin_pie"
+            | "minecraft:cookie"
+    )
+}
+
+fn tick_eat(
+    host: &mut dyn ServerHost,
+    bot: PlayerRef,
+    age: &mut u16,
+    slot: &mut Option<usize>,
+    start_food: &mut Option<i32>,
+) -> Step {
+    *age += 1;
+    let cur_food = bot.food(host).map(|f| f.level).unwrap_or(20);
+    let initial = *start_food.get_or_insert(cur_food);
+    if cur_food > initial || cur_food >= 20 {
+        return Step::Done(format!("Finished eating ({cur_food}/20 food)."));
+    }
+    if *age > 45 {
+        return Step::Done(format!("Food is at {cur_food}/20."));
+    }
+    if slot.is_none() {
+        let Some(slots) = bot.inventory_slots(host) else {
+            return Step::Done("Inventory unavailable.".into());
+        };
+        let Some((food_slot, _)) = slots
+            .iter()
+            .find(|(s, st)| *s < 36 && is_edible(&st.item().id(host)))
+        else {
+            return Step::Done("I have no food in my inventory.".into());
+        };
+        *slot = select_slot_to_hotbar(host, bot, *food_slot);
+    }
+    let Some(hotbar_slot) = *slot else {
+        return Step::Done("Could not select food in hotbar.".into());
+    };
+    Step::Control(format!("use_item {hotbar_slot}"))
+}
+
+fn tick_goto(
+    host: &dyn ServerHost,
+    owner: PlayerRef,
+    bot: PlayerRef,
+    pos: Pos,
+    age: &mut u16,
+) -> Step {
+    *age += 1;
+    if *age > 300 {
+        return Step::Done("Could not reach destination in time.".into());
+    }
+    let Some(feet) = bot.entity().position(host) else {
+        return Step::Done("Missing position.".into());
+    };
+    let dest = [pos[0] as f64 + 0.5, pos[1] as f64, pos[2] as f64 + 0.5];
+    if squared_distance(feet, dest) <= 6.25 {
+        let _ = owner;
+        return Step::Done(format!("Arrived near {}, {}, {}.", pos[0], pos[1], pos[2]));
+    }
+    Step::Control(format!("true {} {} {}", dest[0], dest[1], dest[2]))
+}
+
+fn tick_sleep(host: &dyn ServerHost, level: LevelRef, bot: PlayerRef, age: &mut u16) -> Step {
+    *age += 1;
+    if *age > 80 {
+        return Step::Done("Timed out trying to reach bed.".into());
+    }
+    let Some(feet) = bot.entity().position(host) else {
+        return Step::Done("Missing position.".into());
+    };
+    let Some((bed_pos, _)) = nearest_block(host, level, feet, 14, -2..=4, |id| {
+        id.ends_with("_bed")
+    }) else {
+        return Step::Done("No bed nearby within 14 blocks.".into());
+    };
+    if squared_distance(feet, center(bed_pos)) > 4.0 * 4.0 {
+        return Step::Control(format!(
+            "true {} {} {}",
+            bed_pos[0] as f64 + 0.5,
+            bed_pos[1] as f64,
+            bed_pos[2] as f64 + 0.5
+        ));
+    }
+    if *age > 10 {
+        return Step::Done("Used nearby bed.".into());
+    }
+    Step::Control(format!(
+        "use_on -1 {} {} {} 1",
+        bed_pos[0], bed_pos[1], bed_pos[2]
+    ))
+}
+
+pub struct CombatJob {
+    mode: CombatMode,
+    target_kind: Option<String>,
+    kills: u16,
+    age: u16,
+    cooldown: u8,
+}
+
+fn is_food_animal(kind: &str) -> bool {
+    matches!(
+        kind,
+        "minecraft:cow"
+            | "minecraft:pig"
+            | "minecraft:sheep"
+            | "minecraft:chicken"
+            | "minecraft:rabbit"
+            | "minecraft:mooshroom"
+            | "minecraft:salmon"
+            | "minecraft:cod"
+    )
+}
+
+impl CombatJob {
+    fn tick(
+        &mut self,
+        host: &mut dyn ServerHost,
+        owner: PlayerRef,
+        level: LevelRef,
+        bot: PlayerRef,
+    ) -> Step {
+        self.age += 1;
+        if self.age == 1 {
+            equip_best_gear(host, bot);
+        }
+        if self.mode != CombatMode::Defend && self.age > 300 {
+            return Step::Done(format!("Combat finished ({} defeated).", self.kills));
+        }
+        self.cooldown = self.cooldown.saturating_sub(1);
+        let Some((feet, owner_pos)) = bot
+            .entity()
+            .position(host)
+            .zip(owner.entity().position(host))
+        else {
+            return Step::Done("Missing position.".into());
+        };
+        let search_center = if self.mode == CombatMode::Defend {
+            owner_pos
+        } else {
+            feet
+        };
+        let radius = if self.mode == CombatMode::Defend {
+            14.0
+        } else {
+            20.0
+        };
+        let player_entities: Vec<EntityRef> = host
+            .players()
+            .server_players()
+            .into_iter()
+            .map(|p| p.entity())
+            .collect();
+        let mut targets: Vec<(EntityRef, [f64; 3], u32)> = level
+            .entities_in(
+                host,
+                search_center.map(|v| v - radius),
+                search_center.map(|v| v + radius),
+            )
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|e| {
+                if e == owner.entity() || e == bot.entity() || player_entities.contains(&e) {
+                    return None;
+                }
+                let kind = e.kind(host)?.id(host);
+                if kind == "minecraft:player" {
+                    return None;
+                }
+                let alive = host.living(e)?.alive(host) == Some(true);
+                if !alive {
+                    return None;
+                }
+                let matches_mode = match self.mode {
+                    CombatMode::Defend => hostile(&kind),
+                    CombatMode::Attack => {
+                        if let Some(ref wanted) = self.target_kind {
+                            kind == *wanted
+                        } else {
+                            hostile(&kind)
+                        }
+                    }
+                    CombatMode::Hunt => {
+                        if let Some(ref wanted) = self.target_kind {
+                            kind == *wanted
+                        } else {
+                            is_food_animal(&kind)
+                        }
+                    }
+                };
+                if !matches_mode {
+                    return None;
+                }
+                let pos = e.position(host)?;
+                Some((e, pos, (squared_distance(feet, pos) * 100.0) as u32))
+            })
+            .collect();
+        targets.sort_by_key(|(_, _, d)| *d);
+        let Some((target, tpos, _)) = targets.into_iter().next() else {
+            return match self.mode {
+                CombatMode::Defend => Step::Control(format!(
+                    "true {} {} {}",
+                    owner_pos[0], owner_pos[1], owner_pos[2]
+                )),
+                CombatMode::Attack => Step::Done(if self.kills > 0 {
+                    format!("Defeated {} mob(s).", self.kills)
+                } else {
+                    "No matching hostile mobs nearby.".into()
+                }),
+                CombatMode::Hunt => Step::Done(if self.kills > 0 {
+                    format!("Hunted {} animal(s).", self.kills)
+                } else {
+                    "No matching animals nearby.".into()
+                }),
+            };
+        };
+        let dist_sq = squared_distance(feet, tpos);
+        if dist_sq > 3.1 * 3.1 {
+            return Step::Control(format!("true {} {} {}", tpos[0], tpos[1], tpos[2]));
+        }
+        if self.cooldown == 0 && bot.attack_strength_scale(host, 0.5).unwrap_or(1.0) >= 0.85 {
+            self.cooldown = 6;
+            if let Some(living) = host.living(bot.entity()) {
+                living.swing(host, Hand::Main, true);
+            }
+            if host.living(target).and_then(|l| l.health(host)).unwrap_or(1.0) <= 4.0 {
+                self.kills += 1;
+            }
+            return Step::Control(format!(
+                "attack {} {} {} {}",
+                target.id(),
+                tpos[0],
+                tpos[1] + 0.9,
+                tpos[2]
+            ));
+        }
+        Step::Control(format!("pickup true {} {} {}", tpos[0], tpos[1], tpos[2]))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,6 +2012,7 @@ mod tests {
         }
         assert!(Job::parse("how do I mine stone?").is_none());
     }
+
     #[test]
     fn inventory_directions_are_distinct() {
         assert!(matches!(
@@ -482,5 +2035,19 @@ mod tests {
             Job::parse("collect drops"),
             Some(Ok(Job::Drops { .. }))
         ));
+    }
+
+    #[test]
+    fn mindcraft_jobs_and_blueprints_are_bounded() {
+        assert!(!blueprint([0, 64, 0], "shelter").is_empty());
+        assert!(!blueprint([0, 64, 0], "pillar").is_empty());
+        assert!(blueprint([0, 64, 0], "unknown").is_empty());
+        assert!(Job::from_mine("stone", 32).is_ok());
+        assert!(Job::from_mine("stone", 33).is_err());
+        assert!(matches!(Job::parse("build shelter"), Some(Ok(Job::Place(_)))));
+        assert!(matches!(Job::parse("craft torch 4"), Some(Ok(Job::Craft { count: 4, .. }))));
+        assert!(matches!(Job::parse("smelt iron_ingot 2"), Some(Ok(Job::Smelt(_)))));
+        assert!(matches!(Job::parse("defend me"), Some(Ok(Job::Combat(_)))));
+        assert!(matches!(Job::parse("status"), Some(Ok(Job::Status))));
     }
 }

@@ -22,9 +22,23 @@ pub enum Intent {
     Stop {},
     Inventory {},
     GiveAll {},
+    CollectDrops {},
     Defend {},
     Attack { mob: String },
+    Hunt { mob: String },
     Transfer { item: String, count: u16 },
+    Deposit { item: String, count: u16 },
+    Mine { block: String, count: u16 },
+    Place { block: String, count: u16 },
+    Build { structure: String },
+    Craft { item: String, count: u16 },
+    Smelt { item: String, count: u16 },
+    Eat {},
+    Equip { item: String },
+    GoTo { x: i32, y: i32, z: i32 },
+    Sleep {},
+    Chest { mode: String, item: String, count: u16 },
+    Status {},
     SetWeather { weather: String },
     SetTime { time: String },
 }
@@ -33,8 +47,31 @@ impl Intent {
     pub fn validate(&self) -> bool {
         match self {
             Self::Chat { text } => valid_text(text, MAX_REPLY),
-            Self::Attack { mob } => mob.is_empty() || resource_id(mob),
-            Self::Transfer { item, count } => resource_id(item) && (1..=MAX_COUNT).contains(count),
+            Self::Attack { mob } | Self::Hunt { mob } => mob.is_empty() || resource_id(mob),
+            Self::Transfer { item, count } | Self::Deposit { item, count } => {
+                resource_id(item) && (1..=MAX_COUNT).contains(count)
+            }
+            Self::Mine { block, count } | Self::Place { block, count } => {
+                resource_id(block) && (1..=32).contains(count)
+            }
+            Self::Build { structure } => matches!(
+                structure.as_str(),
+                "shelter" | "hut" | "pillar" | "bridge" | "wall" | "platform" | "staircase" | "torch"
+            ),
+            Self::Craft { item, count } | Self::Smelt { item, count } => {
+                resource_id(item) && (1..=64).contains(count)
+            }
+            Self::Equip { item } => item.is_empty() || resource_id(item),
+            Self::GoTo { x, y, z } => {
+                (-30_000_000..=30_000_000).contains(x)
+                    && (-64..=320).contains(y)
+                    && (-30_000_000..=30_000_000).contains(z)
+            }
+            Self::Chest { mode, item, count } => {
+                matches!(mode.as_str(), "store" | "take")
+                    && (item.is_empty() || resource_id(item))
+                    && (1..=MAX_COUNT).contains(count)
+            }
             Self::SetWeather { weather } => {
                 matches!(weather.as_str(), "clear" | "rain" | "thunder")
             }
@@ -49,7 +86,11 @@ impl Intent {
             | Self::Stop {}
             | Self::Inventory {}
             | Self::GiveAll {}
-            | Self::Defend {} => true,
+            | Self::CollectDrops {}
+            | Self::Defend {}
+            | Self::Eat {}
+            | Self::Sleep {}
+            | Self::Status {} => true,
         }
     }
 }
@@ -99,6 +140,16 @@ pub struct GameContext {
     pub time_of_day: Option<String>,
     pub online_players: Vec<String>,
     pub companion_inventory: Vec<String>,
+    #[serde(default)]
+    pub companion_health: Option<f32>,
+    #[serde(default)]
+    pub companion_food: Option<i32>,
+    #[serde(default)]
+    pub companion_mode: Option<String>,
+    #[serde(default)]
+    pub nearby_blocks: Vec<String>,
+    #[serde(default)]
+    pub nearby_entities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -392,6 +443,47 @@ mod tests {
             Intent::Transfer {
                 item: "minecraft:diamond_sword".into(),
                 count: 10
+            }
+            .validate()
+        );
+        assert!(
+            Intent::Mine {
+                block: "minecraft:oak_log".into(),
+                count: 8
+            }
+            .validate()
+        );
+        assert!(
+            !Intent::Mine {
+                block: "minecraft:stone".into(),
+                count: 33
+            }
+            .validate()
+        );
+        assert!(
+            Intent::Build {
+                structure: "shelter".into()
+            }
+            .validate()
+        );
+        assert!(
+            !Intent::Build {
+                structure: "death_star".into()
+            }
+            .validate()
+        );
+        assert!(
+            Intent::Craft {
+                item: "minecraft:crafting_table".into(),
+                count: 1
+            }
+            .validate()
+        );
+        assert!(
+            Intent::Chest {
+                mode: "store".into(),
+                item: "minecraft:cobblestone".into(),
+                count: 32
             }
             .validate()
         );

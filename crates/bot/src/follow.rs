@@ -122,19 +122,31 @@ impl Follow {
             p.yaw += turn.clamp(-30., 30.);
         }
         let mut pos = [p.x, p.y, p.z];
+        let in_water = self
+            .terrain
+            .in_water([p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]);
+        if in_water && pos[1] < floor + 0.1 {
+            self.velocity = self.velocity.max(0.18);
+        }
         if self.velocity != 0. {
             pos[1] = (p.y + self.velocity).max(if self.velocity < 0. { floor } else { p.y });
-            self.velocity = (self.velocity - 0.08) * 0.98;
+            self.velocity = if in_water {
+                (self.velocity - 0.04) * 0.85
+            } else {
+                (self.velocity - 0.08) * 0.98
+            };
         }
-        let fraction = 0.21 / dist.max(0.21);
+        let step_speed = if in_water { 0.14 } else { 0.21 };
+        let fraction = step_speed / dist.max(step_speed);
         let candidate = [p.x + dx * fraction, pos[1], p.z + dz * fraction];
         if self.terrain.clear(candidate) {
             pos = candidate;
         }
-        if pos[1] > floor && self.velocity == 0. && dist <= 0.4 {
+        if pos[1] > floor && self.velocity == 0. && dist <= 0.45 {
             self.velocity = -0.0784;
         }
-        if pos[1] == floor {
+        if pos[1] <= floor && self.velocity <= 0. {
+            pos[1] = floor;
             self.velocity = 0.;
         }
         if !self.terrain.clear(pos) || pos == [p.x, p.y, p.z] && dist > 0.001 {

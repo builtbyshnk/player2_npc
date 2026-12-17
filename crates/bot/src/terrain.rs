@@ -15,6 +15,7 @@ pub type Pos = [i32; 3];
 enum Cell {
     Open,
     Solid,
+    Water,
     Avoid,
 }
 
@@ -22,6 +23,95 @@ enum Cell {
 pub struct Terrain {
     states: Vec<Cell>,
     columns: HashMap<[i32; 2], Vec<Cell>>,
+}
+
+fn is_passable_non_solid(name: &str) -> bool {
+    matches!(
+        name,
+        "air"
+            | "cave_air"
+            | "void_air"
+            | "short_grass"
+            | "tall_grass"
+            | "fern"
+            | "large_fern"
+            | "dead_bush"
+            | "bush"
+            | "firefly_bush"
+            | "wildflowers"
+            | "leaf_litter"
+            | "pink_petals"
+            | "dandelion"
+            | "poppy"
+            | "blue_orchid"
+            | "allium"
+            | "azure_bluet"
+            | "red_tulip"
+            | "orange_tulip"
+            | "white_tulip"
+            | "pink_tulip"
+            | "oxeye_daisy"
+            | "cornflower"
+            | "lily_of_the_valley"
+            | "sunflower"
+            | "lilac"
+            | "rose_bush"
+            | "peony"
+            | "torch"
+            | "wall_torch"
+            | "soul_torch"
+            | "soul_wall_torch"
+            | "redstone_torch"
+            | "redstone_wall_torch"
+            | "lever"
+            | "rail"
+            | "powered_rail"
+            | "detector_rail"
+            | "activator_rail"
+            | "ladder"
+            | "vine"
+            | "glow_lichen"
+            | "sugar_cane"
+            | "wheat"
+            | "carrots"
+            | "potatoes"
+            | "beetroots"
+            | "redstone_wire"
+            | "tripwire"
+            | "tripwire_hook"
+            | "snow"
+            | "moss_carpet"
+            | "pale_moss_carpet"
+            | "lily_pad"
+    ) || name.ends_with("_carpet")
+        || name.ends_with("_button")
+        || name.ends_with("_pressure_plate")
+        || name.ends_with("_sapling")
+        || name.ends_with("_sign")
+        || name.ends_with("_wall_sign")
+        || name.ends_with("_hanging_sign")
+}
+
+fn is_walkable_surface(name: &str) -> bool {
+    matches!(
+        name,
+        "dirt_path"
+            | "farmland"
+            | "soul_sand"
+            | "mud"
+            | "chest"
+            | "trapped_chest"
+            | "ender_chest"
+            | "barrel"
+            | "enchanting_table"
+            | "lectern"
+            | "stonecutter"
+            | "composter"
+            | "cauldron"
+            | "hopper"
+    ) || name.ends_with("_slab")
+        || name.ends_with("_stairs")
+        || name.ends_with("_bed")
 }
 
 impl Terrain {
@@ -40,28 +130,33 @@ impl Terrain {
                 .trim_start_matches("minecraft:");
             let cell = if air {
                 Cell::Open
-            } else if fluid
-                || matches!(
-                    name,
-                    "fire"
-                        | "soul_fire"
-                        | "lava"
-                        | "water"
-                        | "cactus"
-                        | "magma_block"
-                        | "powder_snow"
-                        | "campfire"
-                        | "soul_campfire"
-                        | "sweet_berry_bush"
-                        | "cobweb"
-                        | "wither_rose"
-                        | "nether_portal"
-                        | "end_portal"
-                        | "pointed_dripstone"
-                        | "bubble_column"
-                )
-            {
+            } else if matches!(
+                name,
+                "fire"
+                    | "soul_fire"
+                    | "lava"
+                    | "magma_block"
+                    | "cactus"
+                    | "campfire"
+                    | "soul_campfire"
+                    | "powder_snow"
+                    | "sweet_berry_bush"
+                    | "cobweb"
+                    | "wither_rose"
+                    | "nether_portal"
+                    | "end_portal"
+                    | "pointed_dripstone"
+                    | "bubble_column"
+            ) {
                 Cell::Avoid
+            } else if matches!(name, "water" | "seagrass" | "tall_seagrass" | "kelp" | "kelp_plant")
+                || fluid
+            {
+                Cell::Water
+            } else if is_passable_non_solid(name) {
+                Cell::Open
+            } else if is_walkable_surface(name) {
+                Cell::Solid
             } else {
                 match shapes.cached_shape(id)? {
                     Some(s) if s.is_block() => Cell::Solid,
@@ -121,7 +216,7 @@ impl Terrain {
         for i in [(x - 0.29999).floor() as i32, (x + 0.29999).floor() as i32] {
             for k in [(z - 0.29999).floor() as i32, (z + 0.29999).floor() as i32] {
                 for j in y.floor() as i32..=(y + 1.79999).floor() as i32 {
-                    if self.cell([i, j, k]) != Cell::Open {
+                    if !matches!(self.cell([i, j, k]), Cell::Open | Cell::Water) {
                         return false;
                     }
                 }
@@ -129,10 +224,18 @@ impl Terrain {
         }
         true
     }
+    pub fn in_water(&self, pos: Pos) -> bool {
+        self.cell(pos) == Cell::Water
+    }
     pub fn stand(&self, [x, y, z]: Pos) -> bool {
-        self.cell([x, y - 1, z]) == Cell::Solid
-            && self.cell([x, y, z]) == Cell::Open
-            && self.cell([x, y + 1, z]) == Cell::Open
+        let feet = self.cell([x, y, z]);
+        let head = self.cell([x, y + 1, z]);
+        let below = self.cell([x, y - 1, z]);
+        if !matches!(head, Cell::Open | Cell::Water) {
+            return false;
+        }
+        (feet == Cell::Open && below == Cell::Solid)
+            || (feet == Cell::Water && matches!(below, Cell::Solid | Cell::Water))
     }
     pub fn edge(&self, [x, y, z]: Pos, [i, j, k]: Pos) -> bool {
         if i != x && k != z {
@@ -141,15 +244,19 @@ impl Terrain {
                 && self.stand([x, y, k])
                 && self.stand([i, j, k]);
         }
-        self.stand([i, j, k])
-            && match j - y {
-                0 => true,
-                1 => {
-                    self.cell([x, y + 2, z]) == Cell::Open && self.cell([i, j + 2, k]) == Cell::Open
-                }
-                -1 => self.cell([i, y + 1, k]) == Cell::Open,
-                _ => false,
+        if !self.stand([i, j, k]) {
+            return false;
+        }
+        let dy = j - y;
+        match dy {
+            0 => true,
+            1 => {
+                matches!(self.cell([x, y + 2, z]), Cell::Open | Cell::Water)
+                    && matches!(self.cell([i, j + 2, k]), Cell::Open | Cell::Water)
             }
+            -3..=-1 => (j + 1..=y + 1).all(|cy| matches!(self.cell([i, cy, k]), Cell::Open | Cell::Water)),
+            _ => false,
+        }
     }
 
     // A* with octile distance. The goal includes the four adjacent spaces.
@@ -164,7 +271,7 @@ impl Terrain {
         let mut queue = BinaryHeap::from([Reverse((0, 0, start))]);
         let mut seen = HashMap::from([(start, (0, start))]);
         while let Some(Reverse((_, cost, p))) = queue.pop() {
-            if seen.len() > 4096 {
+            if seen.len() > 8192 {
                 break;
             }
             if cost != seen[&p].0 {
@@ -189,12 +296,19 @@ impl Terrain {
                 [1, -1],
                 [-1, -1],
             ] {
-                for dy in [0, 1, -1] {
+                for dy in [0, 1, -1, -2, -3] {
+                    if dx != 0 && dz != 0 && dy != 0 {
+                        continue;
+                    }
                     let q = [p[0] + dx, p[1] + dy, p[2] + dz];
+                    let water_penalty = if self.cell(q) == Cell::Water { 18 } else { 0 };
                     let next = cost
+                        + water_penalty
                         + match dy {
                             1 => 26,
                             -1 => 20,
+                            -2 => 28,
+                            -3 => 36,
                             _ if dx != 0 && dz != 0 => 14,
                             _ => 10,
                         };
@@ -218,7 +332,7 @@ mod tests {
 
     fn platform() -> Terrain {
         let mut t = Terrain {
-            states: vec![Cell::Open, Cell::Solid, Cell::Avoid],
+            states: vec![Cell::Open, Cell::Solid, Cell::Avoid, Cell::Water],
             ..Terrain::default()
         };
         t.columns.insert([0, 0], vec![Cell::Open; 24 * 4096]);
@@ -228,6 +342,28 @@ mod tests {
             }
         }
         t
+    }
+
+    #[test]
+    fn traverses_water_and_safe_two_block_drops() {
+        let mut t = platform();
+        for x in 5..=7 {
+            t.update([x, 63, 2], 3); // water pool
+            t.update([x, 62, 2], 1);
+        }
+        let path = t.path_to([2, 64, 2], [9, 64, 2], false);
+        assert!(!path.is_empty());
+
+        // Safe 2-block drop
+        let mut t2 = platform();
+        for x in 6..16 {
+            t2.update([x, 63, 3], 0);
+            t2.update([x, 62, 3], 0);
+            t2.update([x, 61, 3], 1);
+        }
+        let drop_path = t2.path_to([3, 64, 3], [9, 62, 3], true);
+        assert!(!drop_path.is_empty());
+        assert!(drop_path.contains(&[9, 62, 3]));
     }
 
     #[test]

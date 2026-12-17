@@ -952,6 +952,17 @@ fn serve_server(
             conn.send(&ClientMessage::SetName {
                 name: state.settings.companion_name.clone(),
             })?;
+            let (skin_value, skin_signature) = match &state.settings.companion_skin_value {
+                Some(v) => (Some(v.clone()), state.settings.companion_skin_signature.clone()),
+                None => (
+                    Some(player2_npc_protocol::DEFAULT_SKIN_VALUE.to_string()),
+                    Some(player2_npc_protocol::DEFAULT_SKIN_SIGNATURE.to_string()),
+                ),
+            };
+            conn.send(&ClientMessage::SetSkin {
+                value: skin_value,
+                signature: skin_signature,
+            })?;
             conn.send(&ClientMessage::Ready { ready: state.ready })?;
         }
 

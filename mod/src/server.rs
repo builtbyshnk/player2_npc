@@ -41,6 +41,38 @@ static INVENTORY: AttachmentType<StackList<ItemResource>> = AttachmentType {
     sync: false,
     codec: Some(ITEM_STACKS),
 };
+static COMPANION_NAME: AttachmentType<String> = AttachmentType {
+    namespace: NAMESPACE,
+    name: "companion_name",
+    default: String::new,
+    copy_on_death: true,
+    sync: false,
+    codec: Some(AttachmentCodec {
+        encode: |value| Ok([("value".into(), Tag::ByteArray(value.as_bytes().to_vec()))].into()),
+        decode: |tag| match tag.get(&"value".into()) {
+            Some(Tag::ByteArray(bytes)) => {
+                String::from_utf8(bytes.clone()).map_err(|_| AttachmentError::Decode)
+            }
+            _ => Err(AttachmentError::Decode),
+        },
+    }),
+};
+static COMPANION_SKIN: AttachmentType<String> = AttachmentType {
+    namespace: NAMESPACE,
+    name: "companion_skin",
+    default: String::new,
+    copy_on_death: true,
+    sync: false,
+    codec: Some(AttachmentCodec {
+        encode: |value| Ok([("value".into(), Tag::ByteArray(value.as_bytes().to_vec()))].into()),
+        decode: |tag| match tag.get(&"value".into()) {
+            Some(Tag::ByteArray(bytes)) => {
+                String::from_utf8(bytes.clone()).map_err(|_| AttachmentError::Decode)
+            }
+            _ => Err(AttachmentError::Decode),
+        },
+    }),
+};
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
 static DEDICATED: AtomicBool = AtomicBool::new(false);
@@ -169,10 +201,13 @@ pub fn receive_uuid(uuid: u128, input: ClientMessage) {
         ClientMessage::SetSkin { value, signature }
             if crate::protocol::valid_skin(value.as_deref(), signature.as_deref()) =>
         {
-            let skin = (
-                value.unwrap_or_else(|| "eyJ0ZXh0dXJlcyI6e319".into()),
-                signature,
-            );
+            let skin = match value {
+                Some(v) => (v, signature),
+                None => (
+                    crate::protocol::DEFAULT_SKIN_VALUE.into(),
+                    Some(crate::protocol::DEFAULT_SKIN_SIGNATURE.into()),
+                ),
+            };
             if session.skin.as_ref() != Some(&skin) {
                 session.skin = Some(skin);
                 session.appearance_dirty = true;
@@ -633,7 +668,53 @@ fn collect_dropped_items(host: &mut dyn ServerHost, player: PlayerRef, body: Bod
     }
 }
 
-fn game_context(host: &mut dyn ServerHost, player: PlayerRef, current: Body) -> GameContext {
+fn summarize_item_counts(entries: impl Iterator<Item = (String, u32)>, limit: usize) -> Vec<String> {
+    let mut totals = std::collections::BTreeMap::<String, u32>::new();
+    for (id, count) in entries {
+        let name = id.trim_start_matches("minecraft:").replace('_', " ");
+        *totals.entry(name).or_default() += count;
+    }
+    totals
+        .into_iter()
+        .take(limit)
+        .map(|(name, count)| format!("{count} {name}"))
+        .collect()
+}
+
+fn notable_block(id: &str) -> bool {
+    let short = id.trim_start_matches("minecraft:");
+    short.ends_with("_log")
+        || short.ends_with("_ore")
+        || short.ends_with("_bed")
+        || matches!(
+            short,
+            "crafting_table"
+                | "furnace"
+                | "blast_furnace"
+                | "smoker"
+                | "chest"
+                | "trapped_chest"
+                | "barrel"
+                | "water"
+                | "lava"
+                | "wheat"
+                | "carrots"
+                | "potatoes"
+                | "sugar_cane"
+                | "torch"
+                | "anvil"
+                | "enchanting_table"
+        )
+}
+
+fn build_game_context(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    level: LevelRef,
+    companion_entity: Option<EntityRef>,
+    bot_player: Option<PlayerRef>,
+    companion_mode: Option<String>,
+) -> GameContext {
     let owner = player.uuid();
     let companion_name = STATE
         .lock()
@@ -647,7 +728,7 @@ fn game_context(host: &mut dyn ServerHost, player: PlayerRef, current: Body) -> 
         .levels()
         .list_levels()
         .iter()
-        .position(|&level| level == current.level)
+        .position(|&lvl| lvl == level)
     {
         Some(0) => "minecraft:overworld".to_string(),
         Some(1) => "minecraft:the_nether".to_string(),
@@ -661,15 +742,17 @@ fn game_context(host: &mut dyn ServerHost, player: PlayerRef, current: Body) -> 
             pos[2].floor() as i32,
         ]
     };
-    let player_pos = player.entity().position(host).map(to_block_pos);
-    let companion_pos = current.entity.position(host).map(to_block_pos);
-    let biome = player_pos.and_then(|pos| current.level.biome_at(host, pos));
-    let weather = match current.level.weather(host) {
+    let player_pos_f64 = player.entity().position(host);
+    let player_pos = player_pos_f64.map(to_block_pos);
+    let companion_pos_f64 = companion_entity.and_then(|e| e.position(host));
+    let companion_pos = companion_pos_f64.map(to_block_pos);
+    let biome = player_pos.and_then(|pos| level.biome_at(host, pos));
+    let weather = match level.weather(host) {
         Some((_, thunder)) if thunder > 0.2 => "thunderstorm".to_string(),
         Some((rain, _)) if rain > 0.2 => "rain".to_string(),
         _ => "clear".to_string(),
     };
-    let time_of_day = current.level.day_time(host).map(|ticks| {
+    let time_of_day = level.day_time(host).map(|ticks| {
         let day = ticks.div_euclid(24_000);
         let phase_tick = ticks.rem_euclid(24_000);
         let phase = match phase_tick {
@@ -688,22 +771,62 @@ fn game_context(host: &mut dyn ServerHost, player: PlayerRef, current: Body) -> 
         .into_iter()
         .filter_map(|p| p.name(host))
         .collect();
-    let items = inventory(owner);
-    let mut totals = std::collections::BTreeMap::<String, u32>::new();
-    for slot in 0..SLOTS {
-        if let Some(resource) = items.resource(host, slot) {
-            let name = resource
-                .item()
-                .id(host)
-                .trim_start_matches("minecraft:")
-                .replace('_', " ");
-            *totals.entry(name).or_default() += items.amount(host, slot);
+    let companion_inventory = if let Some(bot) = bot_player {
+        let slots = bot.inventory_slots(host).unwrap_or_default();
+        summarize_item_counts(
+            slots
+                .into_iter()
+                .filter(|(slot, _)| *slot < 36)
+                .map(|(_, s)| (s.item().id(host), s.count())),
+            36,
+        )
+    } else if companion_entity.is_some() {
+        let items = inventory(owner);
+        let mut list = Vec::new();
+        for slot in 0..SLOTS {
+            if let Some(resource) = items.resource(host, slot) {
+                list.push((resource.item().id(host), items.amount(host, slot)));
+            }
         }
+        summarize_item_counts(list.into_iter(), 36)
+    } else {
+        Vec::new()
+    };
+    let companion_health = companion_entity.and_then(|e| host.living(e)?.health(host));
+    let companion_food = bot_player.and_then(|b| b.food(host).map(|f| f.level));
+    let mut nearby_blocks = Vec::new();
+    if let Some([cx, cy, cz]) = companion_pos.or(player_pos) {
+        let mut counts = std::collections::BTreeMap::<String, u32>::new();
+        for dy in -3..=5 {
+            for dx in -8..=8 {
+                for dz in -8..=8 {
+                    if let Some(st) = level.block_state(host, [cx + dx, cy + dy, cz + dz]) {
+                        let id = st.block().id(host);
+                        if notable_block(&id) {
+                            *counts.entry(id).or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
+        nearby_blocks = summarize_item_counts(counts.into_iter(), 20);
     }
-    let companion_inventory = totals
-        .into_iter()
-        .map(|(name, count)| format!("{count} {name}"))
-        .collect();
+    let mut nearby_entities = Vec::new();
+    if let Some(origin) = companion_pos_f64.or(player_pos_f64) {
+        let mut counts = std::collections::BTreeMap::<String, u32>::new();
+        for entity in level
+            .entities_in(host, origin.map(|v| v - RANGE), origin.map(|v| v + RANGE))
+            .unwrap_or_default()
+        {
+            if Some(entity) == companion_entity || entity == player.entity() {
+                continue;
+            }
+            if let Some(kind) = entity.kind(host).map(|k| k.id(host)) {
+                *counts.entry(kind).or_default() += 1;
+            }
+        }
+        nearby_entities = summarize_item_counts(counts.into_iter(), 20);
+    }
 
     GameContext {
         companion_name,
@@ -716,7 +839,36 @@ fn game_context(host: &mut dyn ServerHost, player: PlayerRef, current: Body) -> 
         time_of_day,
         online_players,
         companion_inventory,
+        companion_health,
+        companion_food,
+        companion_mode,
+        nearby_blocks,
+        nearby_entities,
     }
+}
+
+fn game_context(host: &mut dyn ServerHost, player: PlayerRef, current: Body) -> GameContext {
+    let mode = match current.order {
+        Order::Follow => "following",
+        Order::Stay => "staying",
+        Order::Defend | Order::Attack(_, _) => "defending",
+    };
+    build_game_context(
+        host,
+        player,
+        current.level,
+        Some(current.entity),
+        None,
+        Some(mode.to_string()),
+    )
+}
+
+fn bot_game_context(host: &mut dyn ServerHost, player: PlayerRef, level: LevelRef) -> GameContext {
+    let owner = player.uuid();
+    let bot = player_bot::bot_player(owner, host);
+    let entity = bot.map(|b| b.entity());
+    let mode = player_bot::mode_label(owner);
+    build_game_context(host, player, level, entity, bot, Some(mode))
 }
 
 fn begin(host: &mut dyn ServerHost, player: PlayerRef, text: String) -> Result<(), &'static str> {
@@ -767,6 +919,9 @@ fn begin(host: &mut dyn ServerHost, player: PlayerRef, text: String) -> Result<(
     let (aimed, targets, context) = if let Some(current) = current {
         let (aimed, targets) = targets(host, player, current.level);
         (aimed, targets, Some(game_context(host, player, current)))
+    } else if network && let Some(level) = player.level(host) {
+        let (aimed, targets) = targets(host, player, level);
+        (aimed, targets, Some(bot_game_context(host, player, level)))
     } else {
         (None, Vec::new(), None)
     };
@@ -849,7 +1004,7 @@ fn targets(
     (aimed, nearby)
 }
 
-fn hostile(kind: &str) -> bool {
+pub(crate) fn hostile(kind: &str) -> bool {
     matches!(
         kind,
         "minecraft:zombie"
@@ -1086,6 +1241,53 @@ fn set_order(host: &mut dyn ServerHost, owner: u128, order: Order) {
     });
 }
 
+fn apply_weather(host: &mut dyn ServerHost, level: LevelRef, weather: &str) -> String {
+    let ok = match weather {
+        "clear" => {
+            let a = level.set_weather(host, 12000, 0, false, false);
+            let b = level.set_weather_levels(host, 0.0, 0.0);
+            a || b
+        }
+        "rain" => {
+            let a = level.set_weather(host, 0, 12000, true, false);
+            let b = level.set_weather_levels(host, 1.0, 0.0);
+            a || b
+        }
+        "thunder" => {
+            let a = level.set_weather(host, 0, 12000, true, true);
+            let b = level.set_weather_levels(host, 1.0, 1.0);
+            a || b
+        }
+        _ => false,
+    };
+    if ok {
+        match weather {
+            "clear" => "Cleared the weather.".into(),
+            "rain" => "Started rain.".into(),
+            "thunder" => "Started a thunderstorm.".into(),
+            _ => "Updated the weather.".into(),
+        }
+    } else {
+        "Could not change the weather right now.".into()
+    }
+}
+
+fn apply_time(host: &mut dyn ServerHost, time: &str) -> String {
+    let cmd = match time {
+        "day" => "time set day",
+        "noon" => "time set noon",
+        "sunset" => "time set sunset",
+        "night" => "time set night",
+        "midnight" => "time set midnight",
+        _ => "",
+    };
+    if !cmd.is_empty() && host.commands().run_command(cmd) {
+        format!("Set time to {time}.")
+    } else {
+        "Could not change the time right now.".into()
+    }
+}
+
 fn apply(
     host: &mut dyn ServerHost,
     player: PlayerRef,
@@ -1173,51 +1375,8 @@ fn apply(
             set_order(host, owner, Order::Defend);
             "I will defend you from nearby hostile mobs.".into()
         }
-        Intent::SetWeather { weather } => {
-            let ok = match weather.as_str() {
-                "clear" => {
-                    let a = current.level.set_weather(host, 12000, 0, false, false);
-                    let b = current.level.set_weather_levels(host, 0.0, 0.0);
-                    a || b
-                }
-                "rain" => {
-                    let a = current.level.set_weather(host, 0, 12000, true, false);
-                    let b = current.level.set_weather_levels(host, 1.0, 0.0);
-                    a || b
-                }
-                "thunder" => {
-                    let a = current.level.set_weather(host, 0, 12000, true, true);
-                    let b = current.level.set_weather_levels(host, 1.0, 1.0);
-                    a || b
-                }
-                _ => false,
-            };
-            if ok {
-                match weather.as_str() {
-                    "clear" => "Cleared the weather.".into(),
-                    "rain" => "Started rain.".into(),
-                    "thunder" => "Started a thunderstorm.".into(),
-                    _ => "Updated the weather.".into(),
-                }
-            } else {
-                "Could not change the weather right now.".into()
-            }
-        }
-        Intent::SetTime { time } => {
-            let cmd = match time.as_str() {
-                "day" => "time set day",
-                "noon" => "time set noon",
-                "sunset" => "time set sunset",
-                "night" => "time set night",
-                "midnight" => "time set midnight",
-                _ => "",
-            };
-            if !cmd.is_empty() && host.commands().run_command(cmd) {
-                format!("Set time to {time}.")
-            } else {
-                "Could not change the time right now.".into()
-            }
-        }
+        Intent::SetWeather { weather } => apply_weather(host, current.level, &weather),
+        Intent::SetTime { time } => apply_time(host, &time),
         Intent::Transfer { item, count } => {
             if !near(host, player, current.entity, 8.0) {
                 return "Move closer to your companion.".into();
@@ -1282,6 +1441,29 @@ fn apply(
                     .trim_start_matches("minecraft:")
                     .replace('_', " ")
             )
+        }
+        Intent::Status {} => {
+            let hp = host
+                .living(current.entity)
+                .and_then(|l| Some((l.health(host)?, l.max_health(host)?)))
+                .map(|(h, m)| format!("{h:.1}/{m:.0} HP"))
+                .unwrap_or_else(|| "unknown HP".into());
+            format!("Companion status: {hp}.")
+        }
+        Intent::CollectDrops {}
+        | Intent::Hunt { .. }
+        | Intent::Deposit { .. }
+        | Intent::Mine { .. }
+        | Intent::Place { .. }
+        | Intent::Build { .. }
+        | Intent::Craft { .. }
+        | Intent::Smelt { .. }
+        | Intent::Eat {}
+        | Intent::Equip { .. }
+        | Intent::GoTo { .. }
+        | Intent::Sleep {}
+        | Intent::Chest { .. } => {
+            "Summon PlayerTwo (/companion bot) to mine, craft, build, smelt, eat, sleep, or use chests.".into()
         }
     }
 }
@@ -1355,7 +1537,7 @@ pub(crate) fn apply_appearance(
     bot: PlayerRef,
     joined: bool,
 ) {
-    let (name, skin) = {
+    let (mut name, mut skin) = {
         let mut state = STATE.lock().unwrap();
         let Some(session) = state.players.get_mut(&owner) else {
             return;
@@ -1372,15 +1554,71 @@ pub(crate) fn apply_appearance(
         session.last_refresh = Some(Instant::now());
         (session.name.clone(), session.skin.clone())
     };
-    if let Some(name) = name {
-        let label = format!("[Bot] {name}");
-        bot.set_nickname(host, Some(&label));
-        bot.entity()
-            .set_custom_name(host, Some(Text::literal(label)));
-    }
-    if let Some((value, signature)) = skin
-        && bot.set_profile_property(host, "textures", &value, signature.as_deref())
+    if let Some(ref n) = name {
+        let _ = COMPANION_NAME.set(host, Holder::Player(owner), n.clone());
+    } else if joined
+        && let Ok(Some(saved)) = COMPANION_NAME.get_existing(host, Holder::Player(owner))
+        && !saved.trim().is_empty()
     {
+        if let Some(session) = STATE.lock().unwrap().players.get_mut(&owner) {
+            session.name = Some(saved.clone());
+        }
+        name = Some(saved);
+    }
+    if let Some(ref s) = skin {
+        if let Ok(encoded) = ::serde_json::to_string(s) {
+            let _ = COMPANION_SKIN.set(host, Holder::Player(owner), encoded);
+        }
+    } else if joined
+        && let Ok(Some(saved)) = COMPANION_SKIN.get_existing(host, Holder::Player(owner))
+        && let Ok(parsed) = ::serde_json::from_str::<(String, Option<String>)>(&saved)
+    {
+        if let Some(session) = STATE.lock().unwrap().players.get_mut(&owner) {
+            session.skin = Some(parsed.clone());
+        }
+        skin = Some(parsed);
+    }
+    if let Some(name) = name {
+        let clean = name.trim();
+        if !clean.is_empty() {
+            let label = format!("{clean} (Bot)");
+            let _ = bot.set_nickname(host, Some(&label));
+            let _ = bot
+                .entity()
+                .set_custom_name(host, Some(Text::literal(label)));
+            let team_id = format!("p2_{:08x}", (owner & 0xffff_ffff) as u32);
+            let team = host
+                .team(&team_id)
+                .or_else(|| host.add_team(&team_id).ok());
+            if let Some(team) = team {
+                let _ = host.team_set_color(team.clone(), Some(TeamColor::Aqua));
+                let _ = host.team_join(team, ScoreHolder::Player(bot));
+                let prefix = if clean.eq_ignore_ascii_case("PlayerTwo")
+                    || clean.eq_ignore_ascii_case("Companion")
+                {
+                    "\"\"".to_string()
+                } else {
+                    ::serde_json::json!({
+                        "text": format!("[{clean}] "),
+                        "color": "aqua"
+                    })
+                    .to_string()
+                };
+                let _ = host
+                    .commands()
+                    .run_command(&format!("team modify {team_id} prefix {prefix}"));
+            }
+        }
+    }
+    let (value, signature) = match skin {
+        Some((v, s)) => (v, s),
+        None if joined => (
+            crate::protocol::DEFAULT_SKIN_VALUE.to_string(),
+            Some(crate::protocol::DEFAULT_SKIN_SIGNATURE.to_string()),
+        ),
+        None => return,
+    };
+    if bot.set_profile_property(host, "textures", &value, signature.as_deref()) {
         bot.refresh(host);
     }
 }
@@ -1407,12 +1645,20 @@ pub(crate) fn network_input(host: &mut dyn ServerHost, player: PlayerRef) {
             Some(Ok(Intent::Stay {} | Intent::Stop {})) => player_bot::order(owner, false),
             Some(Ok(Intent::Chat { text })) => text,
             Some(Ok(Intent::Inventory {})) => player_bot::request(owner, crate::skills::Job::List),
+            Some(Ok(Intent::Status {})) => player_bot::request(owner, crate::skills::Job::Status),
             Some(Ok(Intent::GiveAll {})) => player_bot::request(
                 owner,
                 crate::skills::Job::Transfer {
                     item: None,
                     limit: u32::MAX,
                     deposit: false,
+                },
+            ),
+            Some(Ok(Intent::CollectDrops {})) => player_bot::request(
+                owner,
+                crate::skills::Job::Drops {
+                    start: None,
+                    remaining: 100,
                 },
             ),
             Some(Ok(Intent::Transfer { item, count })) => player_bot::request(
@@ -1423,7 +1669,57 @@ pub(crate) fn network_input(host: &mut dyn ServerHost, player: PlayerRef) {
                     deposit: false,
                 },
             ),
-            Some(Ok(_)) => "PlayerTwo supports follow, stay, mining, inventory and chat.".into(),
+            Some(Ok(Intent::Deposit { item, count })) => player_bot::request(
+                owner,
+                crate::skills::Job::Transfer {
+                    item: Some(item),
+                    limit: u32::from(count),
+                    deposit: true,
+                },
+            ),
+            Some(Ok(Intent::Defend {})) => {
+                player_bot::request(owner, crate::skills::Job::combat_defend())
+            }
+            Some(Ok(Intent::Attack { mob })) => {
+                player_bot::request(owner, crate::skills::Job::combat_attack(mob))
+            }
+            Some(Ok(Intent::Hunt { mob })) => {
+                player_bot::request(owner, crate::skills::Job::combat_hunt(mob))
+            }
+            Some(Ok(Intent::Mine { block, count })) => {
+                match crate::skills::Job::from_mine(&block, count) {
+                    Ok(job) => player_bot::request(owner, job),
+                    Err(e) => e.into(),
+                }
+            }
+            Some(Ok(Intent::Place { block, count })) => {
+                player_bot::request(owner, crate::skills::Job::place(&block, count))
+            }
+            Some(Ok(Intent::Build { structure })) => {
+                player_bot::request(owner, crate::skills::Job::build(&structure))
+            }
+            Some(Ok(Intent::Craft { item, count })) => {
+                player_bot::request(owner, crate::skills::Job::craft(&item, count))
+            }
+            Some(Ok(Intent::Smelt { item, count })) => {
+                player_bot::request(owner, crate::skills::Job::smelt(&item, count))
+            }
+            Some(Ok(Intent::Eat {})) => player_bot::request(owner, crate::skills::Job::eat()),
+            Some(Ok(Intent::Equip { item })) => {
+                player_bot::request(owner, crate::skills::Job::equip(&item))
+            }
+            Some(Ok(Intent::GoTo { x, y, z })) => {
+                player_bot::request(owner, crate::skills::Job::goto([x, y, z]))
+            }
+            Some(Ok(Intent::Sleep {})) => player_bot::request(owner, crate::skills::Job::sleep()),
+            Some(Ok(Intent::Chest { mode, item, count })) => {
+                player_bot::request(owner, crate::skills::Job::chest(&mode, &item, count))
+            }
+            Some(Ok(Intent::SetWeather { weather })) => player
+                .level(host)
+                .map(|lvl| apply_weather(host, lvl, &weather))
+                .unwrap_or_else(|| "Weather unavailable.".into()),
+            Some(Ok(Intent::SetTime { time })) => apply_time(host, &time),
             _ => "No reply from the provider.".into(),
         };
         outcome(host, player, text);
