@@ -277,21 +277,57 @@ fn launch_windows_nsis_update(installer: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn launch_linux_appimage_update(downloaded: &Path) -> Result<(), String> {
+fn replace_appimage_atomically(downloaded: &Path, target: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
+
+    fs::set_permissions(downloaded, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("Could not mark updated AppImage executable: {e}"))?;
+
+    if fs::rename(downloaded, target).is_ok() {
+        return Ok(());
+    }
+
+    // `downloaded` is usually in `/tmp` (a separate mount from `$HOME`), so `rename`
+    // fails with EXDEV. Copy into a sibling file on the target filesystem first, then
+    // atomically `rename` so we never open the running AppImage for writing (ETXTBSY).
+    let parent = target.parent().ok_or_else(|| {
+        format!(
+            "Could not determine parent directory for {}",
+            target.display()
+        )
+    })?;
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Player2NPC.AppImage");
+    let staged = parent.join(format!(".{name}.update-{}", std::process::id()));
+
+    if let Err(e) = fs::copy(downloaded, &staged) {
+        let _ = fs::remove_file(&staged);
+        return Err(format!(
+            "Could not stage updated AppImage next to {}: {e}",
+            target.display()
+        ));
+    }
+    if let Err(e) = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)) {
+        let _ = fs::remove_file(&staged);
+        return Err(format!("Could not mark staged AppImage executable: {e}"));
+    }
+    fs::rename(&staged, target).map_err(|e| {
+        let _ = fs::remove_file(&staged);
+        format!("Could not replace AppImage at {}: {e}", target.display())
+    })?;
+    let _ = fs::remove_file(downloaded);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn launch_linux_appimage_update(downloaded: &Path) -> Result<(), String> {
     let target = PathBuf::from(
         std::env::var_os("APPIMAGE")
             .ok_or_else(|| "APPIMAGE environment variable is not set.".to_string())?,
     );
-    fs::set_permissions(downloaded, fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("Could not mark updated AppImage executable: {e}"))?;
-    if fs::rename(downloaded, &target).is_err() {
-        fs::copy(downloaded, &target)
-            .map_err(|e| format!("Could not replace AppImage at {}: {e}", target.display()))?;
-        let _ = fs::remove_file(downloaded);
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("Could not mark AppImage executable: {e}"))?;
-    }
+    replace_appimage_atomically(downloaded, &target)?;
     Command::new(&target)
         .spawn()
         .map_err(|e| format!("Could not relaunch updated AppImage: {e}"))?;
@@ -325,5 +361,32 @@ mod tests {
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
         );
         assert_eq!(parse_sha256sums(sums, "missing.exe"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replaces_appimage_atomically_across_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("p2npc-updater-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src_dir = dir.join("src");
+        let dst_dir = dir.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let downloaded = src_dir.join("new.AppImage");
+        let target = dst_dir.join("Player2NPC.AppImage");
+        fs::write(&downloaded, b"new-binary").unwrap();
+        fs::write(&target, b"old-binary").unwrap();
+
+        replace_appimage_atomically(&downloaded, &target).unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"new-binary");
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        assert!(!downloaded.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

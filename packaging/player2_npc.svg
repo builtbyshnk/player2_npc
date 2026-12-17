@@ -1,6 +1,68 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <rect width="256" height="256" rx="52" fill="#182231"/>
-  <path fill="#4a9898" d="M80 122h96v78H80zM58 128h17v55H58zM181 128h17v55h-17z"/>
-  <path fill="#e5bc94" d="M92 58h72v58H92z"/>
-  <path fill="#303848" d="M92 54h72v20H92zM104 86h11v9h-11zM141 86h11v9h-11z"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="tunic" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+    <linearGradient id="tunicShade" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#14B8A6"/>
+      <stop offset="100%" stop-color="#0F766E"/>
+    </linearGradient>
+    <linearGradient id="skin" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F6D5B0"/>
+      <stop offset="100%" stop-color="#E4B483"/>
+    </linearGradient>
+    <linearGradient id="hair" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="badge" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="45%" r="50%">
+      <stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#2DD4BF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- App tile -->
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#bg)"/>
+  <rect x="18" y="18" width="476" height="476" rx="106" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="4"/>
+  <circle cx="256" cy="250" r="190" fill="url(#glow)"/>
+
+  <!-- Companion torso & arms -->
+  <rect x="156" y="258" width="200" height="158" rx="18" fill="url(#tunic)"/>
+  <!-- Torso collar / v-neck detail -->
+  <path d="M222 258h68l-34 34z" fill="#0F172A" fill-opacity="0.28"/>
+  <rect x="108" y="268" width="38" height="128" rx="14" fill="url(#tunicShade)"/>
+  <rect x="366" y="268" width="38" height="128" rx="14" fill="url(#tunicShade)"/>
+  <!-- Hands -->
+  <rect x="108" y="366" width="38" height="32" rx="10" fill="url(#skin)"/>
+  <rect x="366" y="366" width="38" height="32" rx="10" fill="url(#skin)"/>
+
+  <!-- Companion head -->
+  <rect x="176" y="114" width="160" height="134" rx="22" fill="url(#skin)"/>
+  <!-- Hair -->
+  <path d="M176 136c0-14 11-26 26-26h108c15 0 26 12 26 26v24h-22v-14h-116v14h-22v-24z" fill="url(#hair)"/>
+  <!-- Eyes -->
+  <rect x="206" y="178" width="24" height="22" rx="6" fill="#0F172A"/>
+  <rect x="282" y="178" width="24" height="22" rx="6" fill="#0F172A"/>
+  <!-- Eye highlights -->
+  <rect x="212" y="182" width="8" height="8" rx="2" fill="#38BDF8"/>
+  <rect x="288" y="182" width="8" height="8" rx="2" fill="#38BDF8"/>
+  <!-- Friendly smile -->
+  <rect x="234" y="216" width="44" height="10" rx="5" fill="#9A5B3C" fill-opacity="0.65"/>
+
+  <!-- AI / Voice Companion Signal Badge (top-right) -->
+  <circle cx="388" cy="124" r="46" fill="#0F172A"/>
+  <circle cx="388" cy="124" r="38" fill="url(#badge)"/>
+  <!-- Voice waveform bars inside badge -->
+  <rect x="367" y="114" width="8" height="20" rx="4" fill="#0F172A"/>
+  <rect x="384" y="102" width="8" height="44" rx="4" fill="#0F172A"/>
+  <rect x="401" y="110" width="8" height="28" rx="4" fill="#0F172A"/>
 </svg>

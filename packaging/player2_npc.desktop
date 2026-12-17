@@ -1,7 +1,13 @@
 [Desktop Entry]
+Version=1.0
 Type=Application
 Name=Player 2 NPC
+GenericName=AI Game Companion
+Comment=AI teammate you can summon and talk to on a dedicated Horizon server
 Exec=player2_npc
 Icon=player2_npc
-Categories=Game;
 Terminal=false
+Categories=Game;
+Keywords=horizon;ai;companion;npc;voice;gaming;
+StartupNotify=true
+StartupWMClass=player2_npc

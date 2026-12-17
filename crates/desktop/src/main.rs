@@ -143,6 +143,7 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_decorations: Some(WindowDecorations::Client),
                     titlebar: Some(TitleBar::title_bar_options()),
+                    app_id: Some("player2_npc".to_string()),
                     ..Default::default()
                 },
                 cx,
@@ -725,6 +726,7 @@ impl Panel {
                 text: "Say hello in one sentence.".into(),
                 aimed_mob: None,
                 nearby_mobs: vec![],
+                context: None,
             };
             let result = Provider::new()
                 .and_then(|provider| provider.decide(&settings, &prompt))

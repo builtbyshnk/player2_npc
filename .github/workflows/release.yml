@@ -59,6 +59,10 @@ jobs:
           mkdir -p dist AppDir/usr/share/doc/player2_npc AppDir/usr/share/player2_npc
           cp LICENSE AppDir/usr/share/doc/player2_npc/
           cp mod/target/horizon-mod/player2_npc.hmod AppDir/usr/share/player2_npc/
+          for s in 16 24 32 48 64 128 256 512; do
+            install -Dm644 "packaging/icons/${s}x${s}/player2_npc.png" "AppDir/usr/share/icons/hicolor/${s}x${s}/apps/player2_npc.png"
+          done
+          install -Dm644 packaging/player2_npc.svg AppDir/usr/share/icons/hicolor/scalable/apps/player2_npc.svg
           curl --fail --silent --show-error --location https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage -o linuxdeploy.AppImage
           chmod +x linuxdeploy.AppImage
           APPIMAGE_EXTRACT_AND_RUN=1 OUTPUT=Player2NPC-linux-x86_64.AppImage ./linuxdeploy.AppImage \
