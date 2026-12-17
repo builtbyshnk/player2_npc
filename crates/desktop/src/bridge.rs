@@ -596,12 +596,21 @@ fn resolve_bridge_targets(input: &str) -> Vec<BridgeTarget> {
     vec![BridgeTarget::Tcp(normalized)]
 }
 
-fn discover_dns_bridge_target(host: &str) -> Option<String> {
+pub fn discover_dns_bridge_target(host: &str) -> Option<String> {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty()
+        || trimmed.contains(':')
+        || trimmed.starts_with('[')
+        || trimmed.parse::<std::net::IpAddr>().is_ok()
+        || trimmed.eq_ignore_ascii_case("localhost")
+    {
+        return None;
+    }
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()
         .ok()?;
-    let url = format!("https://cloudflare-dns.com/dns-query?name=_player2npc.{host}&type=TXT");
+    let url = format!("https://cloudflare-dns.com/dns-query?name=_player2npc.{trimmed}&type=TXT");
     let resp = client
         .get(url)
         .header("Accept", "application/dns-json")
