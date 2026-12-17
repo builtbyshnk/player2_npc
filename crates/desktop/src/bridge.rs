@@ -142,6 +142,30 @@ mod tests {
     }
 
     #[test]
+    fn parses_dns_txt_bridge_record() {
+        let doh = serde_json::json!({
+            "Status": 0,
+            "Answer": [
+                {"name": "_player2npc.play.example.com.", "type": 16, "data": "\"wss://npc.example.com\""}
+            ]
+        });
+        assert_eq!(
+            parse_doh_txt_target(&doh),
+            Some("wss://npc.example.com".to_string())
+        );
+        let tcp_doh = serde_json::json!({
+            "Status": 0,
+            "Answer": [
+                {"name": "_player2npc.play.example.com.", "type": 16, "data": "\"bridge.example.com:25576\""}
+            ]
+        });
+        assert_eq!(
+            parse_doh_txt_target(&tcp_doh),
+            Some("bridge.example.com:25576".to_string())
+        );
+    }
+
+    #[test]
     fn resolves_tunnel_and_websocket_addresses() {
         assert_eq!(
             normalize_server_addr("https://bridge.example.com"),
@@ -549,10 +573,66 @@ fn resolve_bridge_targets(input: &str) -> Vec<BridgeTarget> {
     let normalized = normalize_server_addr(input);
     let lower = normalized.to_ascii_lowercase();
     if lower.starts_with("ws://") || lower.starts_with("wss://") {
-        vec![BridgeTarget::WebSocket(normalized)]
-    } else {
-        vec![BridgeTarget::Tcp(normalized)]
+        return vec![BridgeTarget::WebSocket(normalized)];
     }
+    let trimmed = input.trim().trim_end_matches('.');
+    if !trimmed.is_empty()
+        && !trimmed.contains(':')
+        && !trimmed.starts_with('[')
+        && trimmed.parse::<std::net::IpAddr>().is_err()
+        && !trimmed.eq_ignore_ascii_case("localhost")
+        && let Some(discovered) = discover_dns_bridge_target(trimmed)
+    {
+        let mut targets = Vec::with_capacity(2);
+        let disc_lower = discovered.to_ascii_lowercase();
+        if disc_lower.starts_with("ws://") || disc_lower.starts_with("wss://") {
+            targets.push(BridgeTarget::WebSocket(discovered));
+        } else {
+            targets.push(BridgeTarget::Tcp(normalize_server_addr(&discovered)));
+        }
+        targets.push(BridgeTarget::Tcp(normalized));
+        return targets;
+    }
+    vec![BridgeTarget::Tcp(normalized)]
+}
+
+fn discover_dns_bridge_target(host: &str) -> Option<String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .ok()?;
+    let url = format!("https://cloudflare-dns.com/dns-query?name=_player2npc.{host}&type=TXT");
+    let resp = client
+        .get(url)
+        .header("Accept", "application/dns-json")
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().ok()?;
+    parse_doh_txt_target(&json)
+}
+
+fn parse_doh_txt_target(json: &serde_json::Value) -> Option<String> {
+    let answers = json.get("Answer")?.as_array()?;
+    for answer in answers {
+        if answer.get("type").and_then(|v| v.as_u64()) != Some(16) {
+            continue;
+        }
+        let Some(raw) = answer.get("data").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let cleaned = raw.trim().trim_matches('"').trim();
+        let lower = cleaned.to_ascii_lowercase();
+        if lower.starts_with("wss://")
+            || lower.starts_with("ws://")
+            || (!cleaned.is_empty() && !cleaned.contains(char::is_whitespace))
+        {
+            return Some(cleaned.to_owned());
+        }
+    }
+    None
 }
 
 enum BridgeConn {
