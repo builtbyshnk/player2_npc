@@ -20,8 +20,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 use horizon::{
-    DetectedLauncher, HORIZON_BUILD, HorizonAccount, HorizonInstance, HorizonServer,
-    default_launcher_path, detect_accounts_and_servers, detect_launchers, open_url, scan_instances,
+    DetectedLauncher, HORIZON_BUILD, HorizonAccount, HorizonInstance, HorizonServer, ServerPing,
+    default_launcher_path, detect_accounts_and_servers, detect_launchers, open_url,
+    ping_minecraft_server, scan_instances,
 };
 use player2_npc_protocol::{Prompt, data_dir};
 use provider::{
@@ -187,6 +188,7 @@ enum ResultEvent {
         Vec<HorizonAccount>,
         Vec<HorizonServer>,
         std::collections::HashMap<String, String>,
+        std::collections::HashMap<String, ServerPing>,
     ),
     OllamaModels(Result<Vec<String>, String>),
     OllamaPull(String, Result<(), String>),
@@ -221,6 +223,7 @@ struct Panel {
     detected_accounts: Vec<HorizonAccount>,
     detected_servers: Vec<HorizonServer>,
     discovered_wss: std::collections::HashMap<String, String>,
+    server_pings: std::collections::HashMap<String, ServerPing>,
     ollama_models: Vec<String>,
     ollama_running: Option<bool>,
     pulling_model: bool,
@@ -322,6 +325,7 @@ impl Panel {
             detected_accounts: Vec::new(),
             detected_servers: Vec::new(),
             discovered_wss: std::collections::HashMap::new(),
+            server_pings: std::collections::HashMap::new(),
             ollama_models: Vec::new(),
             ollama_running: None,
             pulling_model: false,
@@ -407,10 +411,11 @@ impl Panel {
                     };
                 }
                 ResultEvent::Instances(Err(error)) => self.status = error,
-                ResultEvent::HorizonContext(accounts, servers, wss_map) => {
+                ResultEvent::HorizonContext(accounts, servers, wss_map, pings) => {
                     self.detected_accounts = accounts;
                     self.detected_servers = servers;
                     self.discovered_wss = wss_map;
+                    self.server_pings = pings;
                 }
                 ResultEvent::OllamaModels(Ok(models)) => {
                     self.ollama_running = Some(true);
@@ -786,14 +791,20 @@ impl Panel {
         std::thread::spawn(move || {
             let (accounts, servers) = detect_accounts_and_servers(&launchers);
             let mut wss_map = std::collections::HashMap::new();
+            let mut pings = std::collections::HashMap::new();
             for srv in &servers {
                 if let Some(target) = bridge::discover_dns_bridge_target(&srv.address)
                     && (target.starts_with("wss://") || target.starts_with("ws://"))
                 {
                     wss_map.insert(srv.address.to_ascii_lowercase(), target);
                 }
+                if let Some(ping) = ping_minecraft_server(&srv.address) {
+                    pings.insert(srv.address.to_ascii_lowercase(), ping);
+                }
             }
-            let _ = sender.send(ResultEvent::HorizonContext(accounts, servers, wss_map));
+            let _ = sender.send(ResultEvent::HorizonContext(
+                accounts, servers, wss_map, pings,
+            ));
         });
         cx.notify();
     }
@@ -1183,70 +1194,111 @@ impl Panel {
                         Tag::secondary().small().child(link_label)
                     }),
             )
-            .when(!connected && !self.detected_servers.is_empty(), |c| {
-                let current_addr = self.server_addr.read(cx).value().trim().to_string();
-                c.child(
-                    v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child("Detected Horizon Servers (click to fill):"),
-                        )
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .min_w_0()
-                                .gap_1p5()
-                                .child(
-                                    server_list_row(
-                                        "srv-local",
-                                        "This PC (Local Server)",
-                                        "127.0.0.1:25575",
-                                        None,
-                                        "Local",
-                                        false,
-                                        current_addr == "127.0.0.1",
-                                        cx,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, window, cx| {
-                                            this.server_addr.update(cx, |input, cx| {
-                                                input.set_value("127.0.0.1".to_owned(), window, cx)
-                                            });
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                                .when(
-                                    !self.settings.server_addr.trim().is_empty()
-                                        && self.settings.server_addr.trim() != "127.0.0.1"
-                                        && !self.detected_servers.iter().any(|srv| {
-                                            srv.address.eq_ignore_ascii_case(
-                                                self.settings.server_addr.trim(),
-                                            )
-                                        }),
-                                    |list| {
-                                        let saved = self.settings.server_addr.trim().to_owned();
-                                        let is_wss =
-                                            saved.to_ascii_lowercase().starts_with("wss://")
+            .when(
+                !connected
+                    && (!self.detected_servers.is_empty()
+                        || !self.settings.server_addr.trim().is_empty()),
+                |c| {
+                    let current_addr = self.server_addr.read(cx).value().trim().to_string();
+                    c.child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Your Servers (click to select):"),
+                            )
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_1p5()
+                                    .when(
+                                        !self.settings.server_addr.trim().is_empty()
+                                            && !self.detected_servers.iter().any(|srv| {
+                                                srv.address.eq_ignore_ascii_case(
+                                                    self.settings.server_addr.trim(),
+                                                )
+                                            }),
+                                        |list| {
+                                            let saved = self.settings.server_addr.trim().to_owned();
+                                            let is_wss = saved
+                                                .to_ascii_lowercase()
+                                                .starts_with("wss://")
                                                 || saved.to_ascii_lowercase().starts_with("ws://");
-                                        let selected = current_addr.eq_ignore_ascii_case(&saved);
-                                        let click_addr = saved.clone();
-                                        list.child(
+                                            let selected =
+                                                current_addr.eq_ignore_ascii_case(&saved);
+                                            let click_addr = saved.clone();
+                                            list.child(
+                                                server_list_row(
+                                                    "srv-saved",
+                                                    if is_wss {
+                                                        "Saved Tunnel"
+                                                    } else {
+                                                        "Saved Server"
+                                                    },
+                                                    saved,
+                                                    None,
+                                                    None,
+                                                    "Saved",
+                                                    is_wss,
+                                                    selected,
+                                                    cx,
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.server_addr.update(cx, |input, cx| {
+                                                            input.set_value(
+                                                                click_addr.clone(),
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        });
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                            )
+                                        },
+                                    )
+                                    .children(self.detected_servers.iter().enumerate().map(
+                                        |(idx, srv)| {
+                                            let addr = srv.address.clone();
+                                            let ping = self
+                                                .server_pings
+                                                .get(&addr.to_ascii_lowercase())
+                                                .cloned();
+                                            let title = if !srv.name.trim().is_empty()
+                                                && srv.name != "Minecraft Server"
+                                            {
+                                                srv.name.clone()
+                                            } else if let Some(first) = ping
+                                                .as_ref()
+                                                .and_then(|p| p.description.split(" · ").next())
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                first.to_owned()
+                                            } else {
+                                                srv.address.clone()
+                                            };
+                                            let wss = self
+                                                .discovered_wss
+                                                .get(&addr.to_ascii_lowercase())
+                                                .cloned();
+                                            let is_wss = wss.is_some()
+                                                || addr.to_ascii_lowercase().starts_with("wss://")
+                                                || addr.to_ascii_lowercase().starts_with("ws://");
+                                            let selected = current_addr.eq_ignore_ascii_case(&addr);
+                                            let click_addr = addr.clone();
                                             server_list_row(
-                                                "srv-saved",
-                                                if is_wss {
-                                                    "Saved Tunnel"
-                                                } else {
-                                                    "Saved Server"
-                                                },
-                                                saved,
-                                                None,
-                                                "Saved",
+                                                ("detected-srv", idx),
+                                                title,
+                                                addr,
+                                                wss,
+                                                ping,
+                                                srv.launcher,
                                                 is_wss,
                                                 selected,
                                                 cx,
@@ -1262,50 +1314,13 @@ impl Panel {
                                                     });
                                                     cx.notify();
                                                 }),
-                                            ),
-                                        )
-                                    },
-                                )
-                                .children(self.detected_servers.iter().enumerate().map(
-                                    |(idx, srv)| {
-                                        let addr = srv.address.clone();
-                                        let title = if srv.name.trim().is_empty() {
-                                            srv.address.clone()
-                                        } else {
-                                            srv.name.clone()
-                                        };
-                                        let wss = self
-                                            .discovered_wss
-                                            .get(&addr.to_ascii_lowercase())
-                                            .cloned();
-                                        let is_wss = wss.is_some()
-                                            || addr.to_ascii_lowercase().starts_with("wss://")
-                                            || addr.to_ascii_lowercase().starts_with("ws://");
-                                        let selected = current_addr.eq_ignore_ascii_case(&addr);
-                                        let click_addr = addr.clone();
-                                        server_list_row(
-                                            ("detected-srv", idx),
-                                            title,
-                                            addr,
-                                            wss,
-                                            srv.launcher,
-                                            is_wss,
-                                            selected,
-                                            cx,
-                                        )
-                                        .on_click(
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.server_addr.update(cx, |input, cx| {
-                                                    input.set_value(click_addr.clone(), window, cx)
-                                                });
-                                                cx.notify();
-                                            }),
-                                        )
-                                    },
-                                )),
-                        ),
-                )
-            })
+                                            )
+                                        },
+                                    )),
+                            ),
+                    )
+                },
+            )
             .when(!connected, |c| c.child(Input::new(&self.server_addr)))
             .when(!connected && !self.detected_accounts.is_empty(), |c| {
                 let current_user = self.link_code.read(cx).value().trim().to_string();
@@ -2232,16 +2247,24 @@ fn server_list_row(
     name: impl Into<SharedString>,
     address: impl Into<String>,
     wss: Option<String>,
+    ping: Option<ServerPing>,
     source: &'static str,
     is_wss: bool,
     selected: bool,
     cx: &App,
 ) -> Stateful<Div> {
     let address = address.into();
-    let subtitle = match wss {
+    let addr_line = match wss {
         Some(url) => format!("{address}  →  {url}"),
         None => address,
     };
+    let motd = ping
+        .as_ref()
+        .map(|p| p.description.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let players = ping.as_ref().map(|p| format!("{}/{}", p.online, p.max));
+    let icon_path = ping.and_then(|p| p.icon_path);
     let border_color = if selected {
         cx.theme().primary
     } else {
@@ -2260,7 +2283,7 @@ fn server_list_row(
         .justify_between()
         .gap_3()
         .px_3()
-        .py_2()
+        .py_2p5()
         .rounded_lg()
         .border_1()
         .border_color(border_color)
@@ -2272,15 +2295,32 @@ fn server_list_row(
                 .min_w_0()
                 .items_center()
                 .gap_3()
-                .child(solar_icon(
-                    "solar/server-bold.svg",
-                    px(18.),
-                    if selected {
-                        cx.theme().primary
-                    } else {
-                        cx.theme().muted_foreground
-                    },
-                ))
+                .child(match icon_path {
+                    Some(path) => img(path)
+                        .w(px(36.))
+                        .h(px(36.))
+                        .rounded_sm()
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element(),
+                    None => div()
+                        .w(px(36.))
+                        .h(px(36.))
+                        .rounded_sm()
+                        .bg(cx.theme().secondary)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(solar_icon(
+                            "solar/server-bold.svg",
+                            px(20.),
+                            if selected {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().muted_foreground
+                            },
+                        ))
+                        .into_any_element(),
+                })
                 .child(
                     v_flex()
                         .flex_1()
@@ -2293,11 +2333,19 @@ fn server_list_row(
                                 .text_color(cx.theme().foreground)
                                 .child(name.into()),
                         )
+                        .when_some(motd, |col, text| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child(text),
+                            )
+                        })
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(subtitle),
+                                .child(addr_line),
                         ),
                 ),
         )
@@ -2305,6 +2353,9 @@ fn server_list_row(
             h_flex()
                 .items_center()
                 .gap_1p5()
+                .when_some(players, |row, count| {
+                    row.child(Tag::secondary().small().child(count))
+                })
                 .child(if is_wss {
                     Tag::success().small().child("WSS")
                 } else {

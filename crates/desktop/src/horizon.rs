@@ -56,6 +56,14 @@ pub struct HorizonServer {
     pub launcher: &'static str,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerPing {
+    pub description: String,
+    pub online: u32,
+    pub max: u32,
+    pub icon_path: Option<PathBuf>,
+}
+
 pub fn is_compatible_version(version: &str) -> bool {
     version == HORIZON_BUILD
         || version
@@ -422,8 +430,13 @@ fn parse_servers_json(bytes: &[u8], launcher: &'static str) -> Vec<HorizonServer
     };
     list.into_iter()
         .filter_map(|item| {
+            if item.get("official").and_then(Value::as_bool) == Some(true)
+                || item.get("builtin").and_then(Value::as_bool) == Some(true)
+            {
+                return None;
+            }
             let address = item.get("address").and_then(Value::as_str)?.trim();
-            if address.is_empty() {
+            if address.is_empty() || address.eq_ignore_ascii_case("play.playhorizon.dev") {
                 return None;
             }
             let name = item
@@ -439,6 +452,243 @@ fn parse_servers_json(bytes: &[u8], launcher: &'static str) -> Vec<HorizonServer
             })
         })
         .collect()
+}
+
+pub fn ping_minecraft_server(address: &str) -> Option<ServerPing> {
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    let (host, port) = resolve_minecraft_endpoint(address)?;
+    let mut addrs = (host.as_str(), port).to_socket_addrs().ok()?;
+    let sock_addr = addrs.next()?;
+    let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(2)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+    let mut handshake = Vec::new();
+    write_varint(&mut handshake, 0x00);
+    write_varint(&mut handshake, 769);
+    write_varint(&mut handshake, host.len() as i32);
+    handshake.extend_from_slice(host.as_bytes());
+    handshake.extend_from_slice(&port.to_be_bytes());
+    write_varint(&mut handshake, 1);
+
+    let mut packet = Vec::with_capacity(handshake.len() + 5);
+    write_varint(&mut packet, handshake.len() as i32);
+    packet.extend_from_slice(&handshake);
+    stream.write_all(&packet).ok()?;
+    stream.write_all(&[0x01, 0x00]).ok()?;
+    stream.flush().ok()?;
+
+    let _packet_len = read_varint(&mut stream)?;
+    let packet_id = read_varint(&mut stream)?;
+    if packet_id != 0x00 {
+        return None;
+    }
+    let json_len = usize::try_from(read_varint(&mut stream)?).ok()?;
+    if json_len == 0 || json_len > 1024 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; json_len];
+    stream.read_exact(&mut buf).ok()?;
+    let payload: Value = serde_json::from_slice(&buf).ok()?;
+
+    let description = extract_motd_text(payload.get("description"));
+    let online = payload
+        .pointer("/players/online")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let max = payload
+        .pointer("/players/max")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let icon_path = payload
+        .get("favicon")
+        .and_then(Value::as_str)
+        .and_then(|data_url| save_server_icon(address, data_url));
+
+    Some(ServerPing {
+        description,
+        online,
+        max,
+        icon_path,
+    })
+}
+
+fn resolve_minecraft_endpoint(address: &str) -> Option<(String, u16)> {
+    let trimmed = address.trim();
+    if trimmed.is_empty()
+        || trimmed.to_ascii_lowercase().starts_with("ws://")
+        || trimmed.to_ascii_lowercase().starts_with("wss://")
+    {
+        return None;
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && !host.contains(']')
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return Some((host.to_owned(), port));
+    }
+    if let Some(srv) = lookup_minecraft_srv(trimmed) {
+        return Some(srv);
+    }
+    Some((trimmed.to_owned(), 25565))
+}
+
+fn lookup_minecraft_srv(host: &str) -> Option<(String, u16)> {
+    if host.parse::<std::net::IpAddr>().is_ok() || host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let client = Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .ok()?;
+    let url = format!("https://cloudflare-dns.com/dns-query?name=_minecraft._tcp.{host}&type=SRV");
+    let resp = client
+        .get(url)
+        .header("Accept", "application/dns-json")
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: Value = resp.json().ok()?;
+    let answers = json.get("Answer")?.as_array()?;
+    for answer in answers {
+        if answer.get("type").and_then(Value::as_u64) != Some(33) {
+            continue;
+        }
+        let data = answer.get("data")?.as_str()?;
+        let parts: Vec<_> = data.split_whitespace().collect();
+        if parts.len() == 4
+            && let Ok(port) = parts[2].parse::<u16>()
+        {
+            let target = parts[3].trim_end_matches('.').to_owned();
+            if !target.is_empty() {
+                return Some((target, port));
+            }
+        }
+    }
+    None
+}
+
+fn write_varint(out: &mut Vec<u8>, mut value: i32) {
+    let mut u = value as u32;
+    loop {
+        if (u & !0x7f) == 0 {
+            out.push(u as u8);
+            return;
+        }
+        out.push(((u & 0x7f) | 0x80) as u8);
+        u >>= 7;
+        let _ = &mut value;
+    }
+}
+
+fn read_varint<R: std::io::Read>(reader: &mut R) -> Option<i32> {
+    let mut num_read = 0;
+    let mut result = 0i32;
+    loop {
+        let mut byte = [0u8; 1];
+        reader.read_exact(&mut byte).ok()?;
+        let val = (byte[0] & 0x7f) as i32;
+        result |= val << (7 * num_read);
+        num_read += 1;
+        if num_read > 5 {
+            return None;
+        }
+        if (byte[0] & 0x80) == 0 {
+            return Some(result);
+        }
+    }
+}
+
+fn extract_motd_text(desc: Option<&Value>) -> String {
+    let mut raw = String::new();
+    if let Some(value) = desc {
+        collect_component_text(value, &mut raw);
+    }
+    strip_mc_formatting(&raw)
+}
+
+fn collect_component_text(value: &Value, out: &mut String) {
+    match value {
+        Value::String(s) => out.push_str(s),
+        Value::Array(items) => {
+            for item in items {
+                collect_component_text(item, out);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(text) = map.get("text").and_then(Value::as_str) {
+                out.push_str(text);
+            }
+            if let Some(extra) = map.get("extra") {
+                collect_component_text(extra, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn strip_mc_formatting(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '§' {
+            let _ = chars.next();
+            continue;
+        }
+        out.push(ch);
+    }
+    out.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn save_server_icon(address: &str, data_url: &str) -> Option<PathBuf> {
+    let b64 = data_url.trim().strip_prefix("data:image/png;base64,")?;
+    let bytes = decode_base64(b64)?;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let dir = std::env::temp_dir().join("player2-npc-server-icons");
+    fs::create_dir_all(&dir).ok()?;
+    let safe_name: String = address
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let path = dir.join(format!("{safe_name}.png"));
+    fs::write(&path, &bytes).ok()?;
+    Some(path)
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 pub fn open_url(url: &str) -> Result<(), String> {
@@ -475,10 +725,13 @@ mod tests {
         assert!(accounts[0].selected);
         assert_eq!(accounts[1].name, "Alex");
 
-        let servers_json =
-            br#"[{"name":"Example Server","address":"play.example.com","icon":true}]"#;
+        let servers_json = br#"[{"name":"Official","address":"play.playhorizon.dev","icon":true},{"name":"Example Server","address":"play.example.com","icon":true}]"#;
         let servers = parse_servers_json(servers_json, "Horizon Free");
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].address, "play.example.com");
+        assert_eq!(
+            strip_mc_formatting("§a§lKaty's YRN World §r§8| §aSurvival\n§7Gather, craft"),
+            "Katy's YRN World | Survival · Gather, craft"
+        );
     }
 }
