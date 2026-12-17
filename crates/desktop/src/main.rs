@@ -7,6 +7,7 @@ mod audio;
 mod bridge;
 mod horizon;
 mod provider;
+mod updater;
 
 use bridge::{ServerAuth, ServerEvent, Shared, State, VoiceCommand, connect_to_server};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -30,6 +31,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
+use updater::{CURRENT_VERSION, InstallOutcome, UpdateInfo};
 
 const GROQ_KEYS_URL: &str = "https://console.groq.com/keys";
 const OLLAMA_DOWNLOAD_URL: &str = "https://ollama.com/download";
@@ -184,6 +186,8 @@ enum ResultEvent {
     OllamaModels(Result<Vec<String>, String>),
     OllamaPull(String, Result<(), String>),
     ModInstalled(Result<PathBuf, String>),
+    UpdateCheck(Result<Option<UpdateInfo>, String>, bool),
+    UpdateInstall(Result<InstallOutcome, String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -218,6 +222,10 @@ struct Panel {
     show_ai_setup: bool,
     titlebar_dragging: bool,
     server_connecting: bool,
+    available_update: Option<UpdateInfo>,
+    checking_update: bool,
+    installing_update: bool,
+    update_status: Option<String>,
     voice_tx: Option<mpsc::Sender<VoiceCommand>>,
     active_voice_tx: Arc<Mutex<Option<mpsc::Sender<VoiceCommand>>>>,
     server_events: mpsc::Receiver<ServerEvent>,
@@ -314,6 +322,10 @@ impl Panel {
             show_ai_setup: false,
             titlebar_dragging: false,
             server_connecting: false,
+            available_update: None,
+            checking_update: false,
+            installing_update: false,
+            update_status: None,
             voice_tx: None,
             active_voice_tx,
             server_events,
@@ -328,6 +340,7 @@ impl Panel {
             sender,
         };
         panel.refresh_ollama(cx);
+        panel.check_updates(false, cx);
         if !panel.launchers.is_empty() {
             panel.find_instances(cx);
             panel.refresh_horizon_context(cx);
@@ -422,6 +435,49 @@ impl Panel {
                     self.find_instances(cx);
                 }
                 ResultEvent::ModInstalled(Err(error)) => self.status = error,
+                ResultEvent::UpdateCheck(result, manual) => {
+                    self.checking_update = false;
+                    match result {
+                        Ok(Some(info)) => {
+                            self.update_status = Some(format!("Update {} is available.", info.tag));
+                            self.available_update = Some(info);
+                        }
+                        Ok(None) => {
+                            self.available_update = None;
+                            if manual {
+                                self.update_status = Some(format!(
+                                    "You are on the latest version (v{CURRENT_VERSION})."
+                                ));
+                                self.status =
+                                    format!("Player 2 NPC v{CURRENT_VERSION} is up to date.");
+                            }
+                        }
+                        Err(error) => {
+                            if manual {
+                                self.update_status = Some(error.clone());
+                                self.status = error;
+                            }
+                        }
+                    }
+                }
+                ResultEvent::UpdateInstall(result) => {
+                    self.installing_update = false;
+                    match result {
+                        Ok(InstallOutcome::Restarting) => {
+                            self.status = "Installing update and restarting…".into();
+                            cx.quit();
+                        }
+                        Ok(InstallOutcome::OpenedReleasePage) => {
+                            self.status =
+                                "Opened GitHub Releases in your browser to download the update."
+                                    .into();
+                        }
+                        Err(error) => {
+                            self.update_status = Some(error.clone());
+                            self.status = error;
+                        }
+                    }
+                }
             }
         }
         while let Ok(event) = self.server_events.try_recv() {
@@ -790,6 +846,44 @@ impl Panel {
         let events_tx = self.server_sender.clone();
         std::thread::spawn(move || {
             connect_to_server(addr, auth, shared, voice_rx, events_tx);
+        });
+        cx.notify();
+    }
+
+    fn check_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.checking_update || self.installing_update {
+            return;
+        }
+        self.checking_update = true;
+        if manual {
+            self.update_status = Some("Checking GitHub Releases…".into());
+            self.status = "Checking for updates…".into();
+        }
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(ResultEvent::UpdateCheck(
+                updater::check_for_update(),
+                manual,
+            ));
+        });
+        cx.notify();
+    }
+
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        if self.installing_update {
+            return;
+        }
+        let Some(info) = self.available_update.clone() else {
+            return;
+        };
+        self.installing_update = true;
+        self.update_status = Some(format!("Downloading {}…", info.tag));
+        self.status = format!("Downloading update {}…", info.tag);
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(ResultEvent::UpdateInstall(updater::download_and_install(
+                &info,
+            )));
         });
         cx.notify();
     }
@@ -1626,6 +1720,46 @@ impl Render for Panel {
                                             .into_any_element()
                                     }),
                             )
+                            .when_some(self.available_update.clone(), |content, info| {
+                                content.child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .px_4()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .bg(cx.theme().secondary)
+                                        .border_1()
+                                        .border_color(cx.theme().primary)
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_sm()
+                                                .text_color(cx.theme().foreground)
+                                                .child(format!(
+                                                    "New version {} is available (current: v{}).",
+                                                    info.tag, CURRENT_VERSION
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new("banner-install-update")
+                                                .label(if self.installing_update {
+                                                    "Updating…".to_string()
+                                                } else {
+                                                    format!("Update to {}", info.tag)
+                                                })
+                                                .small()
+                                                .primary()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.install_update(cx)
+                                                })),
+                                        ),
+                                )
+                            })
                             .child(
                                 v_flex()
                                     .w_full()
@@ -1889,6 +2023,89 @@ impl Render for Panel {
                                             ),
                                     )
                                     .child(self.render_horizon_card(cx))
+                                    .child(
+                                        card(cx)
+                                            .child(section("Updates", cx))
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_3()
+                                                    .flex_wrap()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .text_color(cx.theme().foreground)
+                                                            .child(format!(
+                                                                "Installed version: v{CURRENT_VERSION}"
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .child(
+                                                                button(
+                                                                    "check-updates",
+                                                                    if self.checking_update {
+                                                                        "Checking…"
+                                                                    } else {
+                                                                        "Check for updates"
+                                                                    },
+                                                                    false,
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.check_updates(true, cx)
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .when_some(
+                                                                self.available_update.clone(),
+                                                                |row, info| {
+                                                                    row.child(
+                                                                        Button::new(
+                                                                            "settings-install-update",
+                                                                        )
+                                                                        .label(
+                                                                            if self
+                                                                                .installing_update
+                                                                            {
+                                                                                "Updating…"
+                                                                                    .to_string()
+                                                                            } else {
+                                                                                format!(
+                                                                                    "Update to {}",
+                                                                                    info.tag
+                                                                                )
+                                                                            },
+                                                                        )
+                                                                        .small()
+                                                                        .primary()
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.install_update(
+                                                                                    cx,
+                                                                                )
+                                                                            },
+                                                                        )),
+                                                                    )
+                                                                },
+                                                            ),
+                                                    ),
+                                            )
+                                            .when_some(
+                                                self.update_status.clone(),
+                                                |card_el, msg| {
+                                                    card_el.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .child(msg),
+                                                    )
+                                                },
+                                            ),
+                                    )
                             })
                             .with_animation(
                                 ("page-transition", self.page_transition_id),
