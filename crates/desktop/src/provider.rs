@@ -2,7 +2,9 @@ use player2_npc_protocol::{Intent, MAX_PROMPT, Prompt, valid_text};
 use reqwest::blocking::{Client, RequestBuilder, Response, multipart};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::io::Read;
+use std::sync::Mutex;
 use std::time::Duration;
 
 const GROQ: &str = "https://api.groq.com/openai/v1";
@@ -46,7 +48,10 @@ Use craft for crafting items/tools/planks/sticks/tables/furnaces/chests, smelt f
 Use transfer to give items from companion to owner, deposit to take items from owner to companion, collect_drops to pick up loose items, eat when hungry/hurt, equip (empty item for best weapon/armor) to gear up, sleep to rest in a bed, status to report health/food/position/task. \
 Use defend to guard the owner from hostiles, attack for hostiles (empty mob when unspecified), hunt only when explicitly asked to hunt passive animals for food/drops. \
 Use set_weather (\"clear\", \"rain\", \"thunder\") and set_time (\"day\", \"noon\", \"sunset\", \"night\", \"midnight\") when asked. \
-Use context (online_players, weather, time_of_day, dimension, biome, player_pos, companion_pos, companion_inventory, companion_health, companion_food, companion_mode, nearby_blocks, nearby_entities, player_name) to answer questions accurately in chat. \
+Use {\"action\":\"remember\",\"note\":\"short fact\"} when asked to remember something important, {\"action\":\"save_place\",\"name\":\"home\"} to bookmark your current location under a name (no spaces, e.g. \"home\", \"mine\", \"farm\"), and {\"action\":\"go_to_place\",\"name\":\"home\"} to return to a saved place. \
+Use {\"action\":\"set_mode\",\"mode\":\"self_defense|cowardice|hunting|item_collecting|torch_placing|elbow_room|idle_staring|unstuck|self_preservation\",\"on\":true}, {\"action\":\"modes\"}, {\"action\":\"goal\",\"goal\":\"short goal\"}, {\"action\":\"end_goal\"}, {\"action\":\"move_away\",\"distance\":8}, {\"action\":\"discard\",\"item\":\"...\",\"count\":1}, {\"action\":\"dig_down\",\"depth\":3}, {\"action\":\"go_to_surface\"}, {\"action\":\"view_chest\"}, {\"action\":\"nearby_blocks\"}, {\"action\":\"entities\"}, {\"action\":\"craftable\"}, {\"action\":\"look_at\",\"target\":\"owner\"}, and {\"action\":\"clear_chat\"} when appropriate. \
+For house/hut/shelter builds, Player 2 automatically lays a foundation, corner log pillars, plank walls, glass windows, a door, a sloped roof, and interior torch lighting; pass empty material for balanced multi-material architecture or specify a block (e.g. \"minecraft:stone_bricks\", \"minecraft:spruce_planks\"). In Creative mode, any block is available automatically. \
+Use context (owner_name, owner_health, online_players, weather, time_of_day, dimension, biome, player_pos, companion_pos, companion_inventory, companion_holding, companion_game_mode, companion_health, companion_food, companion_mode, nearby_blocks, nearby_entities, saved_places, memories, recent_history) to answer accurately, stay context-aware, and address your owner naturally by name. \
 Never say an action succeeded before it runs. Use lowercase full resource ids, short single-line text, and no extra fields.";
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -112,6 +117,7 @@ pub fn groq_key_present() -> bool {
 
 pub struct Provider {
     http: Client,
+    history: Mutex<VecDeque<(String, String)>>,
 }
 
 impl Provider {
@@ -124,7 +130,10 @@ impl Provider {
             .no_proxy()
             .build()
             .map_err(|_| "Could not initialize the provider connection".to_string())?;
-        Ok(Self { http })
+        Ok(Self {
+            http,
+            history: Mutex::new(VecDeque::with_capacity(8)),
+        })
     }
 
     pub fn decide(&self, settings: &Settings, prompt: &Prompt) -> Result<Intent, String> {
@@ -144,8 +153,20 @@ impl Provider {
                     configured
                 }
             });
+        let owner_name = prompt
+            .context
+            .as_ref()
+            .map(|c| {
+                if !c.owner_name.is_empty() {
+                    c.owner_name.as_str()
+                } else {
+                    c.player_name.as_str()
+                }
+            })
+            .filter(|name| !name.is_empty())
+            .unwrap_or("your owner");
         let identity = format!(
-            "Your name is {companion_name}. When asked your name or who you are, always answer with your name ({companion_name}); never call yourself \"Companion\" unless your name is actually Companion."
+            "Your name is {companion_name}, and your owner is {owner_name}. Always remember who {owner_name} is, use memories, saved_places, and recent_history for continuity, and when asked your name always answer with {companion_name} (never call yourself \"Companion\" unless your name is actually Companion)."
         );
         let input = json!({
             "message": prompt.text,
@@ -168,10 +189,19 @@ impl Provider {
         } else {
             ""
         };
-        let messages = json!([
-            {"role":"system","content": format!("{SYSTEM} {identity} {format}{guidance}")},
-            {"role":"user","content": input.to_string()}
-        ]);
+        let mut message_list = vec![json!({
+            "role": "system",
+            "content": format!("{SYSTEM} {identity} {format}{guidance}")
+        })];
+        {
+            let hist = self.history.lock().unwrap();
+            for (u, a) in hist.iter() {
+                message_list.push(json!({"role": "user", "content": u}));
+                message_list.push(json!({"role": "assistant", "content": a}));
+            }
+        }
+        message_list.push(json!({"role": "user", "content": input.to_string()}));
+        let messages = Value::Array(message_list);
         let (request, pointer) = match settings.backend {
             Backend::Groq => {
                 let mut request = json!({
@@ -196,7 +226,19 @@ impl Provider {
             ),
         };
         let body = read_json(send(request)?)?;
-        decode_intent(&body, pointer, strict_groq)
+        let intent = decode_intent(&body, pointer, strict_groq)?;
+        {
+            let mut hist = self.history.lock().unwrap();
+            if matches!(intent, Intent::ClearChat {}) {
+                hist.clear();
+            } else if let Ok(serialized) = serde_json::to_string(&intent) {
+                if hist.len() >= 8 {
+                    hist.pop_front();
+                }
+                hist.push_back((prompt.text.clone(), serialized));
+            }
+        }
+        Ok(intent)
     }
 
     pub fn transcribe(&self, wav: Vec<u8>) -> Result<String, String> {
@@ -522,7 +564,9 @@ fn ollama_intent_schema() -> Value {
                     "defend", "attack", "hunt", "transfer", "deposit", "mine", "place", "build",
                     "activate", "explore", "craft", "smelt", "eat", "equip", "go_to", "sleep",
                     "chest", "status", "set_weather", "set_time", "move_away", "discard",
-                    "dig_down", "go_to_surface", "view_chest", "set_mode", "goal", "end_goal"
+                    "dig_down", "go_to_surface", "view_chest", "set_mode", "goal", "end_goal",
+                    "remember", "save_place", "go_to_place", "nearby_blocks", "entities",
+                    "modes", "clear_chat", "look_at", "craftable"
                 ]
             },
             "text": {"type": "string"},
@@ -536,6 +580,9 @@ fn ollama_intent_schema() -> Value {
             "depth": {"type": "integer"},
             "on": {"type": "boolean"},
             "goal": {"type": "string"},
+            "note": {"type": "string"},
+            "name": {"type": "string"},
+            "target": {"type": "string"},
             "count": {"type": "integer"},
             "x": {"type": "integer"},
             "y": {"type": "integer"},
@@ -619,10 +666,19 @@ fn intent_schema() -> Value {
         ("view_chest", json!({})),
         (
             "set_mode",
-            json!({"mode": {"type": "string", "enum": ["self_defense", "cowardice", "hunting", "item_collecting", "torch_placing", "idle_staring"]}, "on": {"type": "boolean"}}),
+            json!({"mode": {"type": "string", "enum": ["self_defense", "cowardice", "hunting", "item_collecting", "torch_placing", "elbow_room", "idle_staring", "unstuck", "self_preservation"]}, "on": {"type": "boolean"}}),
         ),
         ("goal", json!({"goal": {"type": "string"}})),
         ("end_goal", json!({})),
+        ("remember", json!({"note": {"type": "string"}})),
+        ("save_place", json!({"name": {"type": "string"}})),
+        ("go_to_place", json!({"name": {"type": "string"}})),
+        ("nearby_blocks", json!({})),
+        ("entities", json!({})),
+        ("modes", json!({})),
+        ("clear_chat", json!({})),
+        ("look_at", json!({"target": {"type": "string"}})),
+        ("craftable", json!({})),
     ];
     let variants: Vec<_> = variants
         .into_iter()
@@ -790,5 +846,70 @@ mod tests {
                 count: 1
             })
         );
+
+        let remember =
+            json!({"intent": {"action": "remember", "note": "Owner likes spruce roofs"}})
+                .to_string();
+        let remember_reply = json!({"choices": [{"message": {"content": remember}}]});
+        assert_eq!(
+            decode_intent(&remember_reply, "/choices/0/message/content", true),
+            Ok(Intent::Remember {
+                note: "Owner likes spruce roofs".into()
+            })
+        );
+
+        let save_place = json!({"action": "save_place", "name": "home"}).to_string();
+        let save_reply = json!({"message": {"content": save_place}});
+        assert_eq!(
+            decode_intent(&save_reply, "/message/content", false),
+            Ok(Intent::SavePlace {
+                name: "home".into()
+            })
+        );
+
+        let go_place = json!({"intent": {"action": "go_to_place", "name": "home"}}).to_string();
+        let go_reply = json!({"choices": [{"message": {"content": go_place}}]});
+        assert_eq!(
+            decode_intent(&go_reply, "/choices/0/message/content", true),
+            Ok(Intent::GoToPlace {
+                name: "home".into()
+            })
+        );
+
+        let set_mode =
+            json!({"intent": {"action": "set_mode", "mode": "torch_placing", "on": true}})
+                .to_string();
+        let set_mode_reply = json!({"choices": [{"message": {"content": set_mode}}]});
+        assert_eq!(
+            decode_intent(&set_mode_reply, "/choices/0/message/content", true),
+            Ok(Intent::SetMode {
+                mode: "torch_placing".into(),
+                on: true,
+            })
+        );
+
+        let look_at = json!({"action": "look_at", "target": "owner"}).to_string();
+        let look_reply = json!({"message": {"content": look_at}});
+        assert_eq!(
+            decode_intent(&look_reply, "/message/content", false),
+            Ok(Intent::LookAt {
+                target: "owner".into(),
+            })
+        );
+
+        for (action, expected) in [
+            ("nearby_blocks", Intent::NearbyBlocks {}),
+            ("entities", Intent::Entities {}),
+            ("modes", Intent::Modes {}),
+            ("clear_chat", Intent::ClearChat {}),
+            ("craftable", Intent::Craftable {}),
+        ] {
+            let msg = json!({"action": action}).to_string();
+            let reply = json!({"message": {"content": msg}});
+            assert_eq!(
+                decode_intent(&reply, "/message/content", false),
+                Ok(expected)
+            );
+        }
     }
 }

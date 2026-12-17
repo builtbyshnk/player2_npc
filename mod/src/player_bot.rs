@@ -107,18 +107,86 @@ pub fn respawned(id: u128) {
         s.respawned.store(true, Ordering::Release);
     }
 }
+struct BotModes {
+    self_defense: bool,
+    cowardice: bool,
+    hunting: bool,
+    item_collecting: bool,
+    torch_placing: bool,
+    elbow_room: bool,
+    idle_staring: bool,
+    unstuck: bool,
+    self_preservation: bool,
+}
+
+impl Default for BotModes {
+    fn default() -> Self {
+        Self {
+            self_defense: true,
+            cowardice: false,
+            hunting: false,
+            item_collecting: true,
+            torch_placing: false,
+            elbow_room: false,
+            idle_staring: true,
+            unstuck: true,
+            self_preservation: true,
+        }
+    }
+}
+
+impl BotModes {
+    fn set(&mut self, mode: &str, on: bool) -> bool {
+        match mode {
+            "self_defense" => self.self_defense = on,
+            "cowardice" => self.cowardice = on,
+            "hunting" => self.hunting = on,
+            "item_collecting" => self.item_collecting = on,
+            "torch_placing" => self.torch_placing = on,
+            "elbow_room" => self.elbow_room = on,
+            "idle_staring" => self.idle_staring = on,
+            "unstuck" => self.unstuck = on,
+            "self_preservation" => self.self_preservation = on,
+            _ => return false,
+        }
+        true
+    }
+
+    fn summary(&self) -> String {
+        let pairs = [
+            ("self_defense", self.self_defense),
+            ("cowardice", self.cowardice),
+            ("hunting", self.hunting),
+            ("item_collecting", self.item_collecting),
+            ("torch_placing", self.torch_placing),
+            ("elbow_room", self.elbow_room),
+            ("idle_staring", self.idle_staring),
+            ("unstuck", self.unstuck),
+            ("self_preservation", self.self_preservation),
+        ];
+        let items: Vec<String> = pairs
+            .into_iter()
+            .map(|(k, v)| format!("{k}: {}", if v { "on" } else { "off" }))
+            .collect();
+        format!("Modes: {}", items.join(", "))
+    }
+}
+
 struct Bot {
     identity: &'static Slot,
     child: Child,
     controls: std::sync::mpsc::SyncSender<String>,
     job: Option<Job>,
     next_update: Instant,
+    last_mode_tick: Instant,
     recovery: Recovery,
     started: Instant,
     placed: bool,
     walking: bool,
     listed: bool,
     closing: bool,
+    modes: BotModes,
+    goal: Option<String>,
 }
 pub fn enabled(name: &str) -> bool {
     SLOTS.iter().any(|s| s.owner.eq_ignore_ascii_case(name))
@@ -216,6 +284,7 @@ pub fn summon(host: &mut dyn ServerHost, player: PlayerRef) -> Result<&'static s
         controls,
         job: None,
         next_update: Instant::now(),
+        last_mode_tick: Instant::now(),
         recovery: Recovery::default(),
         identity,
         child,
@@ -224,6 +293,8 @@ pub fn summon(host: &mut dyn ServerHost, player: PlayerRef) -> Result<&'static s
         walking: true,
         listed: true,
         closing: false,
+        modes: BotModes::default(),
+        goal: None,
     });
     Ok("PlayerTwo is joining.")
 }
@@ -288,8 +359,20 @@ pub fn set_mode(owner: u128, mode: &str, on: bool) -> String {
         && let Some(bot) = identity.bot.lock().unwrap().as_mut()
         && !bot.closing
     {
-        let state = if on { "on" } else { "off" };
-        return format!("Mode {mode} turned {state}.");
+        if bot.modes.set(mode, on) {
+            let state = if on { "on" } else { "off" };
+            return format!("Mode {mode} turned {state}.");
+        }
+        return format!("Unknown mode {mode}.");
+    }
+    "Summon PlayerTwo first.".into()
+}
+pub fn modes_report(owner: u128) -> String {
+    if let Some(identity) = owned(owner)
+        && let Some(bot) = identity.bot.lock().unwrap().as_ref()
+        && !bot.closing
+    {
+        return bot.modes.summary();
     }
     "Summon PlayerTwo first.".into()
 }
@@ -298,6 +381,7 @@ pub fn set_goal(owner: u128, goal: Option<String>) -> String {
         && let Some(bot) = identity.bot.lock().unwrap().as_mut()
         && !bot.closing
     {
+        bot.goal = goal.clone();
         return match goal {
             Some(g) => format!("Goal set: {g}"),
             None => "Goal cleared.".into(),
@@ -443,10 +527,67 @@ fn tick_slot(host: &mut dyn ServerHost, level: LevelRef, identity: &Slot) -> Opt
                 bot.next_update = Instant::now() + Duration::from_millis(150);
                 return Some(player);
             }
-            if crate::skills::self_defense_threat(host, player, entity, level, bot.walking) {
+            let threat =
+                crate::skills::self_defense_threat(host, player, entity, level, bot.walking);
+            if bot.modes.cowardice && threat {
+                bot.job = Some(Job::move_away(12));
+                bot.next_update = Instant::now();
+                return Some(player);
+            }
+            if bot.modes.self_defense && threat {
                 bot.job = Some(Job::combat_self_defense());
                 bot.next_update = Instant::now();
                 return Some(player);
+            }
+            if bot.last_mode_tick.elapsed() >= Duration::from_secs(3) {
+                bot.last_mode_tick = Instant::now();
+                if bot.modes.self_preservation
+                    && host
+                        .living(entity.entity())
+                        .and_then(|l| l.health(host))
+                        .is_some_and(|h| h < 6.0)
+                    && threat
+                {
+                    bot.job = Some(Job::move_away(12));
+                    bot.next_update = Instant::now();
+                    return Some(player);
+                }
+                if bot.modes.elbow_room
+                    && let Some(bot_pos) = entity.entity().position(host)
+                    && (bot_pos[0] - target[0]).hypot(bot_pos[2] - target[2]) < 2.2
+                {
+                    bot.job = Some(Job::move_away(4));
+                    bot.next_update = Instant::now();
+                    return Some(player);
+                }
+                if bot.modes.item_collecting
+                    && let Some(bot_pos) = entity.entity().position(host)
+                    && level
+                        .entities_in(host, bot_pos.map(|v| v - 6.0), bot_pos.map(|v| v + 6.0))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .any(|e| host.item_entity(e).is_some())
+                {
+                    bot.job = Some(Job::Drops {
+                        start: None,
+                        remaining: 8,
+                    });
+                    bot.next_update = Instant::now();
+                    return Some(player);
+                }
+                if bot.modes.torch_placing && crate::skills::needs_torch(host, level, entity) {
+                    bot.job = Some(Job::place("minecraft:torch", 1));
+                    bot.next_update = Instant::now();
+                    return Some(player);
+                }
+                if bot.modes.hunting
+                    && entity.is_creative(host) != Some(true)
+                    && entity.food(host).is_some_and(|f| f.level < 18)
+                {
+                    bot.job = Some(Job::combat_hunt(String::new()));
+                    bot.next_update = Instant::now();
+                    return Some(player);
+                }
             }
         }
         if bot.walking

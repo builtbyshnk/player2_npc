@@ -109,6 +109,23 @@ pub enum Intent {
         goal: String,
     },
     EndGoal {},
+    Remember {
+        note: String,
+    },
+    SavePlace {
+        name: String,
+    },
+    GoToPlace {
+        name: String,
+    },
+    NearbyBlocks {},
+    Entities {},
+    Modes {},
+    ClearChat {},
+    LookAt {
+        target: String,
+    },
+    Craftable {},
 }
 
 impl Intent {
@@ -177,8 +194,14 @@ impl Intent {
                     | "item_collecting"
                     | "torch_placing"
                     | "idle_staring"
+                    | "elbow_room"
+                    | "unstuck"
+                    | "self_preservation"
             ),
             Self::Goal { goal } => valid_text(goal, 160),
+            Self::Remember { note } => valid_text(note, 160),
+            Self::SavePlace { name } | Self::GoToPlace { name } => valid_text(name, 32),
+            Self::LookAt { target } => valid_text(target, 64),
             Self::Follow {}
             | Self::Stay {}
             | Self::Stop {}
@@ -191,7 +214,12 @@ impl Intent {
             | Self::Status {}
             | Self::GoToSurface {}
             | Self::ViewChest {}
-            | Self::EndGoal {} => true,
+            | Self::EndGoal {}
+            | Self::NearbyBlocks {}
+            | Self::Entities {}
+            | Self::Modes {}
+            | Self::ClearChat {}
+            | Self::Craftable {} => true,
         }
     }
 }
@@ -251,6 +279,20 @@ pub struct GameContext {
     pub nearby_blocks: Vec<String>,
     #[serde(default)]
     pub nearby_entities: Vec<String>,
+    #[serde(default)]
+    pub owner_name: String,
+    #[serde(default)]
+    pub owner_health: Option<f32>,
+    #[serde(default)]
+    pub companion_holding: Option<String>,
+    #[serde(default)]
+    pub companion_game_mode: Option<String>,
+    #[serde(default)]
+    pub saved_places: Vec<String>,
+    #[serde(default)]
+    pub memories: Vec<String>,
+    #[serde(default)]
+    pub recent_history: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -597,5 +639,79 @@ mod tests {
             }
             .validate()
         );
+        assert!(
+            Intent::Remember {
+                note: "Base is next to the oak forest".into(),
+            }
+            .validate()
+        );
+        assert!(
+            Intent::SavePlace {
+                name: "home".into(),
+            }
+            .validate()
+        );
+        assert!(
+            Intent::GoToPlace {
+                name: "home".into(),
+            }
+            .validate()
+        );
+        assert!(
+            !Intent::SavePlace {
+                name: "bad\nname".into(),
+            }
+            .validate()
+        );
+        assert!(
+            Intent::SetMode {
+                mode: "torch_placing".into(),
+                on: true,
+            }
+            .validate()
+        );
+        assert!(
+            Intent::SetMode {
+                mode: "elbow_room".into(),
+                on: false,
+            }
+            .validate()
+        );
+        assert!(
+            !Intent::SetMode {
+                mode: "unknown_mode".into(),
+                on: true,
+            }
+            .validate()
+        );
+        assert!(
+            Intent::Goal {
+                goal: "Gather wood and craft a crafting table".into(),
+            }
+            .validate()
+        );
+        assert!(Intent::EndGoal {}.validate());
+        assert!(Intent::MoveAway { distance: 10 }.validate());
+        assert!(
+            Intent::Discard {
+                item: "minecraft:dirt".into(),
+                count: 16,
+            }
+            .validate()
+        );
+        assert!(Intent::DigDown { depth: 5 }.validate());
+        assert!(Intent::GoToSurface {}.validate());
+        assert!(Intent::ViewChest {}.validate());
+        assert!(Intent::NearbyBlocks {}.validate());
+        assert!(Intent::Entities {}.validate());
+        assert!(Intent::Modes {}.validate());
+        assert!(Intent::ClearChat {}.validate());
+        assert!(
+            Intent::LookAt {
+                target: "owner".into(),
+            }
+            .validate()
+        );
+        assert!(Intent::Craftable {}.validate());
     }
 }

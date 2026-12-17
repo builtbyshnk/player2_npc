@@ -4,10 +4,16 @@ use crate::protocol::{
 };
 use crate::{KIND, NAMESPACE, send};
 use mod_api::*;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
+
+const MAX_MEMORY_NOTES: usize = 24;
+const MAX_SAVED_PLACES: usize = 16;
+const MAX_HISTORY_ENTRIES: usize = 10;
 
 const RANGE: f64 = 16.0;
 const ROWS: u8 = 3;
@@ -89,8 +95,18 @@ pub fn dedicated() -> bool {
 #[derive(Default)]
 struct State {
     players: HashMap<u128, Session>,
+    memory: HashMap<String, OwnerMemory>,
+    memory_loaded: bool,
     next_request: u64,
     removal: Vec<(u128, Body)>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct OwnerMemory {
+    #[serde(default)]
+    notes: Vec<String>,
+    #[serde(default)]
+    places: BTreeMap<String, [i32; 3]>,
 }
 
 #[derive(Default)]
@@ -107,6 +123,7 @@ struct Session {
     last_refresh: Option<Instant>,
     travel: Option<Order>,
     travel_retry: Option<Instant>,
+    history: VecDeque<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -546,7 +563,194 @@ fn tell(host: &mut dyn ServerHost, player: PlayerRef, text: impl Into<String>) {
     let _ = player.tell(host, Text::literal(format!("[Companion] {}", text.into())));
 }
 
+fn memory_store_path() -> PathBuf {
+    let data_dir = Path::new("/data");
+    if data_dir.is_dir() {
+        data_dir.join("player2-memory.json")
+    } else {
+        PathBuf::from("player2-memory.json")
+    }
+}
+
+fn owner_memory_key(owner: u128) -> String {
+    format!("{owner:032x}")
+}
+
+fn ensure_memory_loaded(state: &mut State) {
+    if state.memory_loaded {
+        return;
+    }
+    state.memory_loaded = true;
+    let path = memory_store_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    if let Ok(loaded) = ::serde_json::from_str::<HashMap<String, OwnerMemory>>(&raw) {
+        state.memory = loaded;
+    }
+}
+
+fn save_memory_bank(memory: &HashMap<String, OwnerMemory>) {
+    let path = memory_store_path();
+    let Ok(encoded) = ::serde_json::to_string_pretty(memory) else {
+        return;
+    };
+    let _ = std::fs::write(path, encoded);
+}
+
+fn clean_single_line(text: &str, max_chars: usize) -> String {
+    let compact: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = compact.split_whitespace().collect::<Vec<_>>().join(" ");
+    trimmed.chars().take(max_chars).collect()
+}
+
+fn clean_place_key(name: &str) -> String {
+    clean_single_line(name, 32)
+        .to_ascii_lowercase()
+        .replace(' ', "_")
+}
+
+fn push_history(state: &mut State, owner: u128, speaker: &str, text: &str) {
+    let cleaned = clean_single_line(text, 140);
+    if cleaned.is_empty() {
+        return;
+    }
+    let session = state.players.entry(owner).or_default();
+    if session.history.len() >= MAX_HISTORY_ENTRIES {
+        session.history.pop_front();
+    }
+    session.history.push_back(format!("{speaker}: {cleaned}"));
+}
+
+fn remember_note(owner: u128, note: &str) -> Result<String, &'static str> {
+    let cleaned = clean_single_line(note, 160);
+    if cleaned.is_empty() {
+        return Err("Tell me what note to remember.");
+    }
+    let mut state = STATE.lock().unwrap();
+    ensure_memory_loaded(&mut state);
+    let entry = state.memory.entry(owner_memory_key(owner)).or_default();
+    entry
+        .notes
+        .retain(|existing| !existing.eq_ignore_ascii_case(&cleaned));
+    if entry.notes.len() >= MAX_MEMORY_NOTES {
+        entry.notes.remove(0);
+    }
+    entry.notes.push(cleaned.clone());
+    save_memory_bank(&state.memory);
+    Ok(cleaned)
+}
+
+pub(crate) fn save_named_place(
+    owner: u128,
+    name: &str,
+    pos: [i32; 3],
+) -> Result<(String, [i32; 3]), &'static str> {
+    let key = clean_place_key(name);
+    if key.is_empty() {
+        return Err("Give the place a short name like home, mine, or farm.");
+    }
+    let mut state = STATE.lock().unwrap();
+    ensure_memory_loaded(&mut state);
+    let entry = state.memory.entry(owner_memory_key(owner)).or_default();
+    if !entry.places.contains_key(&key)
+        && entry.places.len() >= MAX_SAVED_PLACES
+        && let Some(oldest) = entry.places.keys().next().cloned()
+    {
+        entry.places.remove(&oldest);
+    }
+    entry.places.insert(key.clone(), pos);
+    save_memory_bank(&state.memory);
+    Ok((key, pos))
+}
+
+fn find_saved_place(owner: u128, query: &str) -> Option<(String, [i32; 3])> {
+    let needle = clean_place_key(query);
+    if needle.is_empty() {
+        return None;
+    }
+    let mut state = STATE.lock().unwrap();
+    ensure_memory_loaded(&mut state);
+    let places = &state.memory.get(&owner_memory_key(owner))?.places;
+    if let Some(&pos) = places.get(&needle) {
+        return Some((needle, pos));
+    }
+    places
+        .iter()
+        .find(|(key, _)| key.contains(&needle) || needle.contains(key.as_str()))
+        .map(|(key, &pos)| (key.clone(), pos))
+}
+
+fn reference_block_pos(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    owner: u128,
+) -> Option<[i32; 3]> {
+    let entity_pos = player_bot::bot_player(owner, host)
+        .and_then(|bot| bot.entity().position(host))
+        .or_else(|| body(owner).and_then(|b| b.entity.position(host)))
+        .or_else(|| player.entity().position(host))?;
+    Some([
+        entity_pos[0].floor() as i32,
+        entity_pos[1].floor() as i32,
+        entity_pos[2].floor() as i32,
+    ])
+}
+
+fn handle_memory_intent(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    owner: u128,
+    kind: &str,
+    arg: &str,
+) -> String {
+    match kind {
+        "remember" => match remember_note(owner, arg) {
+            Ok(note) => format!("Remembered: {note}"),
+            Err(err) => err.into(),
+        },
+        "save_place" => {
+            let Some(pos) = reference_block_pos(host, player, owner) else {
+                return "Could not determine our position right now.".into();
+            };
+            match save_named_place(owner, arg, pos) {
+                Ok((key, [x, y, z])) => format!("Saved place '{key}' at {x} {y} {z}."),
+                Err(err) => err.into(),
+            }
+        }
+        "go_to_place" => {
+            let Some((key, [x, y, z])) = find_saved_place(owner, arg) else {
+                return format!(
+                    "I don't have a saved place named '{}'.",
+                    clean_single_line(arg, 32)
+                );
+            };
+            if player_bot::active(owner) {
+                let status = player_bot::request(owner, crate::skills::Job::goto([x, y, z]));
+                format!("Heading to saved place '{key}' ({x} {y} {z}). {status}")
+            } else {
+                format!(
+                    "Saved place '{key}' is at {x} {y} {z}. Summon PlayerTwo (/companion bot) so I can walk there."
+                )
+            }
+        }
+        _ => "Unsupported memory action.".into(),
+    }
+}
+
 pub(crate) fn outcome(host: &mut dyn ServerHost, player: PlayerRef, text: String) {
+    {
+        let mut state = STATE.lock().unwrap();
+        let speaker = state
+            .players
+            .get(&player.uuid())
+            .and_then(|s| s.name.clone())
+            .unwrap_or_else(|| "Companion".into());
+        push_history(&mut state, player.uuid(), &speaker, &text);
+    }
     tell(host, player, text.clone());
     send(host, player, &ServerMessage::Outcome { text });
 }
@@ -719,14 +923,44 @@ fn build_game_context(
     companion_mode: Option<String>,
 ) -> GameContext {
     let owner = player.uuid();
-    let companion_name = STATE
-        .lock()
-        .unwrap()
-        .players
-        .get(&owner)
-        .and_then(|session| session.name.clone())
-        .unwrap_or_else(|| "Companion".into());
+    let (companion_name, saved_places, memories, recent_history) = {
+        let mut state = STATE.lock().unwrap();
+        ensure_memory_loaded(&mut state);
+        let companion_name = state
+            .players
+            .get(&owner)
+            .and_then(|session| session.name.clone())
+            .unwrap_or_else(|| "Companion".into());
+        let recent_history = state
+            .players
+            .get(&owner)
+            .map(|session| session.history.iter().cloned().collect())
+            .unwrap_or_default();
+        let (saved_places, memories) = state
+            .memory
+            .get(&owner_memory_key(owner))
+            .map(|mem| {
+                let places = mem
+                    .places
+                    .iter()
+                    .map(|(k, [x, y, z])| format!("{k}: {x}, {y}, {z}"))
+                    .collect();
+                (places, mem.notes.clone())
+            })
+            .unwrap_or_default();
+        (companion_name, saved_places, memories, recent_history)
+    };
     let player_name = player.name(host).unwrap_or_else(|| "Player".into());
+    let owner_health = host
+        .living(player.entity())
+        .and_then(|living| living.health(host));
+    let companion_holding = companion_entity
+        .and_then(|entity| host.living(entity)?.hand_item(host, Hand::Main))
+        .map(|stack| stack.item().id(host));
+    let companion_game_mode = bot_player
+        .or(Some(player))
+        .and_then(|p| p.game_mode(host))
+        .map(|gm| format!("{gm:?}").to_ascii_lowercase());
     let dimension = match host
         .levels()
         .list_levels()
@@ -833,7 +1067,7 @@ fn build_game_context(
 
     GameContext {
         companion_name,
-        player_name,
+        player_name: player_name.clone(),
         dimension,
         biome,
         player_pos,
@@ -847,6 +1081,13 @@ fn build_game_context(
         companion_mode,
         nearby_blocks,
         nearby_entities,
+        owner_name: player_name,
+        owner_health,
+        companion_holding,
+        companion_game_mode,
+        saved_places,
+        memories,
+        recent_history,
     }
 }
 
@@ -877,6 +1118,11 @@ fn bot_game_context(host: &mut dyn ServerHost, player: PlayerRef, level: LevelRe
 fn begin(host: &mut dyn ServerHost, player: PlayerRef, text: String) -> Result<(), &'static str> {
     if !valid_text(&text, MAX_PROMPT) {
         return Err("Enter a short, single-line message.");
+    }
+    {
+        let speaker = player.name(host).unwrap_or_else(|| "Owner".into());
+        let mut state = STATE.lock().unwrap();
+        push_history(&mut state, player.uuid(), &speaker, &text);
     }
     let network = player_bot::active(player.uuid());
     if network {
@@ -1453,6 +1699,9 @@ fn apply(
                 .unwrap_or_else(|| "unknown HP".into());
             format!("Companion status: {hp}.")
         }
+        Intent::Remember { note } => handle_memory_intent(host, player, owner, "remember", &note),
+        Intent::SavePlace { name } => handle_memory_intent(host, player, owner, "save_place", &name),
+        Intent::GoToPlace { name } => handle_memory_intent(host, player, owner, "go_to_place", &name),
         Intent::CollectDrops {}
         | Intent::Hunt { .. }
         | Intent::Deposit { .. }
@@ -1475,8 +1724,19 @@ fn apply(
         | Intent::ViewChest {}
         | Intent::SetMode { .. }
         | Intent::Goal { .. }
-        | Intent::EndGoal {} => {
+        | Intent::EndGoal {}
+        | Intent::NearbyBlocks {}
+        | Intent::Entities {}
+        | Intent::Modes {}
+        | Intent::LookAt { .. }
+        | Intent::Craftable {} => {
             "Summon PlayerTwo (/companion bot) to mine, craft, build, smelt, eat, sleep, or use chests.".into()
+        }
+        Intent::ClearChat {} => {
+            if let Some(session) = STATE.lock().unwrap().players.get_mut(&owner) {
+                session.history.clear();
+            }
+            "Cleared conversation history.".into()
         }
     }
 }
@@ -1756,6 +2016,34 @@ pub(crate) fn network_input(host: &mut dyn ServerHost, player: PlayerRef) {
             Some(Ok(Intent::SetMode { mode, on })) => player_bot::set_mode(owner, &mode, on),
             Some(Ok(Intent::Goal { goal })) => player_bot::set_goal(owner, Some(goal)),
             Some(Ok(Intent::EndGoal {})) => player_bot::set_goal(owner, None),
+            Some(Ok(Intent::Remember { note })) => {
+                handle_memory_intent(host, player, owner, "remember", &note)
+            }
+            Some(Ok(Intent::SavePlace { name })) => {
+                handle_memory_intent(host, player, owner, "save_place", &name)
+            }
+            Some(Ok(Intent::GoToPlace { name })) => {
+                handle_memory_intent(host, player, owner, "go_to_place", &name)
+            }
+            Some(Ok(Intent::NearbyBlocks {})) => {
+                player_bot::request(owner, crate::skills::Job::nearby_blocks())
+            }
+            Some(Ok(Intent::Entities {})) => {
+                player_bot::request(owner, crate::skills::Job::entities())
+            }
+            Some(Ok(Intent::Modes {})) => player_bot::modes_report(owner),
+            Some(Ok(Intent::ClearChat {})) => {
+                if let Some(session) = STATE.lock().unwrap().players.get_mut(&owner) {
+                    session.history.clear();
+                }
+                "Cleared conversation history.".into()
+            }
+            Some(Ok(Intent::LookAt { target })) => {
+                player_bot::request(owner, crate::skills::Job::look_at(&target))
+            }
+            Some(Ok(Intent::Craftable {})) => {
+                player_bot::request(owner, crate::skills::Job::craftable())
+            }
             _ => "No reply from the provider.".into(),
         };
         outcome(host, player, text);

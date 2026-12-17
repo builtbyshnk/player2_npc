@@ -84,6 +84,12 @@ pub enum Job {
         age: u16,
     },
     ViewChest,
+    NearbyBlocks,
+    Entities,
+    Craftable,
+    LookAt {
+        target: String,
+    },
 }
 
 pub enum Step {
@@ -180,6 +186,7 @@ impl Job {
         Self::Place(Placing {
             block: Some(item_id(block)),
             custom_material: None,
+            anchor: None,
             targets: Vec::new(),
             explicit_line: count.clamp(1, 32),
             done: 0,
@@ -196,6 +203,7 @@ impl Job {
         Self::Place(Placing {
             block: None,
             custom_material,
+            anchor: None,
             targets: Vec::new(),
             explicit_line: 0,
             done: 0,
@@ -348,6 +356,24 @@ impl Job {
         Self::ViewChest
     }
 
+    pub fn nearby_blocks() -> Self {
+        Self::NearbyBlocks
+    }
+
+    pub fn entities() -> Self {
+        Self::Entities
+    }
+
+    pub fn craftable() -> Self {
+        Self::Craftable
+    }
+
+    pub fn look_at(target: &str) -> Self {
+        Self::LookAt {
+            target: target.trim().to_string(),
+        }
+    }
+
     pub fn label(&self) -> String {
         match self {
             Self::Menu => "showing inventory".into(),
@@ -381,6 +407,10 @@ impl Job {
             Self::DigDown { .. } => "digging down".into(),
             Self::GoToSurface { .. } => "heading to surface".into(),
             Self::ViewChest => "checking chest".into(),
+            Self::NearbyBlocks => "scanning nearby blocks".into(),
+            Self::Entities => "scanning nearby entities".into(),
+            Self::Craftable => "checking craftable items".into(),
+            Self::LookAt { .. } => "looking at target".into(),
         }
     }
 
@@ -570,6 +600,10 @@ impl Job {
             } => return tick_dig_down(host, level, bot, *depth, start_y, age),
             Self::GoToSurface { age } => return tick_go_to_surface(host, level, bot, age),
             Self::ViewChest => Ok(run_view_chest(host, level, bot)),
+            Self::NearbyBlocks => Ok(run_nearby_blocks(host, level, bot)),
+            Self::Entities => Ok(run_entities(host, level, owner, bot)),
+            Self::Craftable => Ok(run_craftable(host, bot)),
+            Self::LookAt { target } => return tick_look_at(host, level, owner, bot, target),
             Self::Menu => open(host, owner, bot),
             Self::List => Ok(summary(host, bot)),
             Self::Status => Ok(status_report(host, owner, bot)),
@@ -1101,10 +1135,28 @@ impl Mining {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuildRole {
+    Foundation,
+    Wall,
+    Corner,
+    Window,
+    Door,
+    Roof,
+    Light,
+}
+
+impl BuildRole {
+    fn is_optional_detail(self) -> bool {
+        matches!(self, Self::Window | Self::Door | Self::Light)
+    }
+}
+
 pub struct Placing {
     block: Option<String>,
     custom_material: Option<String>,
-    targets: Vec<(Pos, &'static str)>,
+    anchor: Option<Pos>,
+    targets: Vec<(Pos, BuildRole, &'static str)>,
     explicit_line: u16,
     done: u16,
     stall: u16,
@@ -1171,101 +1223,243 @@ fn find_support(host: &dyn ServerHost, level: LevelRef, pos: Pos) -> Option<(Pos
     None
 }
 
-fn blueprint(origin: Pos, structure: &str) -> Vec<(Pos, &'static str)> {
+fn resolve_build_material<'a>(
+    role: BuildRole,
+    default_id: &'static str,
+    custom: Option<&'a str>,
+) -> &'a str {
+    let Some(mat) = custom else {
+        return default_id;
+    };
+    match role {
+        BuildRole::Wall => mat,
+        BuildRole::Foundation => {
+            if matches!(mat, "minecraft:stone_bricks" | "minecraft:deepslate_bricks") {
+                mat
+            } else {
+                default_id
+            }
+        }
+        BuildRole::Corner => match mat {
+            "minecraft:spruce_planks" => "minecraft:spruce_log",
+            "minecraft:birch_planks" => "minecraft:birch_log",
+            "minecraft:jungle_planks" => "minecraft:jungle_log",
+            "minecraft:acacia_planks" => "minecraft:acacia_log",
+            "minecraft:dark_oak_planks" => "minecraft:dark_oak_log",
+            "minecraft:cherry_planks" => "minecraft:cherry_log",
+            "minecraft:oak_planks" => "minecraft:oak_log",
+            _ => default_id,
+        },
+        BuildRole::Roof => match mat {
+            "minecraft:spruce_planks" => "minecraft:dark_oak_planks",
+            "minecraft:dark_oak_planks" => "minecraft:spruce_planks",
+            _ => default_id,
+        },
+        BuildRole::Door => match mat {
+            "minecraft:spruce_planks" => "minecraft:spruce_door",
+            "minecraft:birch_planks" => "minecraft:birch_door",
+            "minecraft:jungle_planks" => "minecraft:jungle_door",
+            "minecraft:acacia_planks" => "minecraft:acacia_door",
+            "minecraft:dark_oak_planks" => "minecraft:dark_oak_door",
+            "minecraft:cherry_planks" => "minecraft:cherry_door",
+            _ => default_id,
+        },
+        BuildRole::Window | BuildRole::Light => default_id,
+    }
+}
+
+fn blueprint_roles(origin: Pos, structure: &str) -> Vec<(Pos, BuildRole, &'static str)> {
     let [ox, oy, oz] = origin;
     let mut plan = Vec::new();
     match structure {
-        "torch" => plan.push(([ox, oy, oz], "minecraft:torch")),
+        "torch" => plan.push(([ox, oy, oz], BuildRole::Light, "minecraft:torch")),
         "pillar" => {
             for dy in 0..4 {
-                plan.push(([ox, oy + dy, oz], "minecraft:cobblestone"));
+                plan.push(([ox, oy + dy, oz], BuildRole::Wall, "minecraft:cobblestone"));
             }
         }
         "wall" => {
             for dy in 0..3 {
                 for dx in -2..=2 {
-                    plan.push(([ox + dx, oy + dy, oz], "minecraft:cobblestone"));
+                    plan.push((
+                        [ox + dx, oy + dy, oz],
+                        BuildRole::Wall,
+                        "minecraft:cobblestone",
+                    ));
                 }
             }
         }
         "platform" => {
             for dx in -1..=1 {
                 for dz in -1..=1 {
-                    plan.push(([ox + dx, oy, oz + dz], "minecraft:oak_planks"));
+                    plan.push((
+                        [ox + dx, oy, oz + dz],
+                        BuildRole::Wall,
+                        "minecraft:oak_planks",
+                    ));
                 }
             }
         }
         "bridge" => {
             for step in 0..6 {
-                plan.push(([ox + step, oy, oz], "minecraft:oak_planks"));
+                plan.push(([ox + step, oy, oz], BuildRole::Wall, "minecraft:oak_planks"));
             }
         }
         "staircase" => {
             for step in 0..4 {
                 for y in 0..=step {
-                    plan.push(([ox + step, oy + y, oz], "minecraft:cobblestone"));
+                    plan.push((
+                        [ox + step, oy + y, oz],
+                        BuildRole::Wall,
+                        "minecraft:cobblestone",
+                    ));
                 }
             }
         }
         "house" | "hut" | "shelter" => {
+            // Stone foundation sill under perimeter walls + plank interior floor.
             for dx in -2i32..=2 {
                 for dz in -2i32..=2 {
-                    plan.push(([ox + dx, oy - 1, oz + dz], "minecraft:oak_planks"));
+                    let edge = dx.abs() == 2 || dz.abs() == 2;
+                    let (role, block) = if edge {
+                        (BuildRole::Foundation, "minecraft:cobblestone")
+                    } else {
+                        (BuildRole::Wall, "minecraft:oak_planks")
+                    };
+                    plan.push(([ox + dx, oy - 1, oz + dz], role, block));
                 }
             }
+            // Walls and corner log pillars (dy = 0..3), leaving doorway & windows for their own pass.
             for dy in 0..3 {
+                let mut windows = Vec::new();
                 for dx in -2i32..=2 {
                     for dz in -2i32..=2 {
                         let edge = dx.abs() == 2 || dz.abs() == 2;
+                        if !edge {
+                            continue;
+                        }
                         let door = dz == -2 && dx == 0 && dy < 2;
+                        if door {
+                            continue;
+                        }
                         let window =
                             dy == 1 && ((dx.abs() == 2 && dz == 0) || (dz == 2 && dx == 0));
-                        if edge && !door && !window {
-                            let mat = if dx.abs() == 2 && dz.abs() == 2 {
-                                "minecraft:oak_log"
-                            } else {
-                                "minecraft:oak_planks"
-                            };
-                            plan.push(([ox + dx, oy + dy, oz + dz], mat));
+                        if window {
+                            windows.push((
+                                [ox + dx, oy + dy, oz + dz],
+                                BuildRole::Window,
+                                "minecraft:glass",
+                            ));
+                        } else if dx.abs() == 2 && dz.abs() == 2 {
+                            plan.push((
+                                [ox + dx, oy + dy, oz + dz],
+                                BuildRole::Corner,
+                                "minecraft:oak_log",
+                            ));
+                        } else {
+                            plan.push((
+                                [ox + dx, oy + dy, oz + dz],
+                                BuildRole::Wall,
+                                "minecraft:oak_planks",
+                            ));
                         }
                     }
                 }
+                plan.extend(windows);
             }
-            // Roof ordered outer-to-inner so every block has an existing solid neighbor.
+            // Contrasting two-tier gabled roof ordered outer-to-inner for solid neighbor support.
             for ring in [2i32, 1, 0] {
                 for dx in -ring..=ring {
                     for dz in -ring..=ring {
-                        if dx.abs() == ring || dz.abs() == ring {
-                            plan.push(([ox + dx, oy + 3, oz + dz], "minecraft:oak_planks"));
+                        if dx.abs().max(dz.abs()) == ring {
+                            plan.push((
+                                [ox + dx, oy + 3, oz + dz],
+                                BuildRole::Roof,
+                                "minecraft:spruce_planks",
+                            ));
                         }
                     }
                 }
             }
+            for ring in [1i32, 0] {
+                for dx in -ring..=ring {
+                    for dz in -ring..=ring {
+                        if dx.abs().max(dz.abs()) == ring {
+                            plan.push((
+                                [ox + dx, oy + 4, oz + dz],
+                                BuildRole::Roof,
+                                "minecraft:spruce_planks",
+                            ));
+                        }
+                    }
+                }
+            }
+            // Front door (lower block only; oy+1 stays clear so both door halves place cleanly) and interior torch.
+            plan.push(([ox, oy, oz - 2], BuildRole::Door, "minecraft:oak_door"));
+            plan.push(([ox + 1, oy, oz + 1], BuildRole::Light, "minecraft:torch"));
         }
         "tower" => {
+            for dx in -1i32..=1 {
+                for dz in -1i32..=1 {
+                    plan.push((
+                        [ox + dx, oy - 1, oz + dz],
+                        BuildRole::Foundation,
+                        "minecraft:cobblestone",
+                    ));
+                }
+            }
             for dy in 0..6 {
+                let mut windows = Vec::new();
                 for dx in -1i32..=1 {
                     for dz in -1i32..=1 {
                         let edge = dx.abs() == 1 || dz.abs() == 1;
                         let door = dz == -1 && dx == 0 && dy < 2;
-                        if edge && !door {
-                            plan.push(([ox + dx, oy + dy, oz + dz], "minecraft:cobblestone"));
+                        if !edge || door {
+                            continue;
+                        }
+                        if (dy == 3 || dy == 4) && dz == 1 && dx == 0 {
+                            windows.push((
+                                [ox + dx, oy + dy, oz + dz],
+                                BuildRole::Window,
+                                "minecraft:glass",
+                            ));
+                        } else {
+                            plan.push((
+                                [ox + dx, oy + dy, oz + dz],
+                                BuildRole::Wall,
+                                "minecraft:cobblestone",
+                            ));
                         }
                     }
                 }
+                plan.extend(windows);
             }
+            plan.push(([ox, oy, oz - 1], BuildRole::Door, "minecraft:oak_door"));
+            plan.push(([ox, oy, oz], BuildRole::Light, "minecraft:torch"));
         }
         "farm" => {
             for dx in -1i32..=1 {
                 for dz in -1i32..=1 {
-                    plan.push(([ox + dx, oy - 1, oz + dz], "minecraft:dirt"));
+                    plan.push((
+                        [ox + dx, oy - 1, oz + dz],
+                        BuildRole::Wall,
+                        "minecraft:dirt",
+                    ));
                 }
             }
-            plan.push(([ox + 2, oy, oz + 2], "minecraft:torch"));
+            plan.push(([ox + 2, oy, oz + 2], BuildRole::Light, "minecraft:torch"));
         }
         _ => {}
     }
     plan
+}
+
+#[cfg(test)]
+fn blueprint(origin: Pos, structure: &str) -> Vec<(Pos, &'static str)> {
+    blueprint_roles(origin, structure)
+        .into_iter()
+        .map(|(pos, _, block)| (pos, block))
+        .collect()
 }
 
 fn pick_building_block(
@@ -1307,6 +1501,29 @@ fn ground_surface_y(host: &dyn ServerHost, level: LevelRef, x: i32, near_y: i32,
     near_y
 }
 
+fn pick_optional_detail_block(
+    host: &mut dyn ServerHost,
+    owner: PlayerRef,
+    bot: PlayerRef,
+    role: BuildRole,
+    preferred: &str,
+) -> Option<usize> {
+    if let Some(slot) = ensure_creative_hotbar(host, owner, bot, preferred) {
+        return Some(slot);
+    }
+    let slots = bot.inventory_slots(host)?;
+    let matches_role = |id: &str| match role {
+        BuildRole::Window => id == "minecraft:glass" || id.ends_with("glass_pane"),
+        BuildRole::Door => id.ends_with("_door") && id != "minecraft:iron_door",
+        BuildRole::Light => id == "minecraft:torch" || id == "minecraft:lantern",
+        _ => false,
+    };
+    slots
+        .iter()
+        .find(|(_, s)| matches_role(&s.item().id(host)))
+        .and_then(|(slot, _)| select_slot_to_hotbar(host, bot, *slot))
+}
+
 impl Placing {
     fn init_targets(
         &mut self,
@@ -1327,13 +1544,27 @@ impl Placing {
         let az = base[2].floor() as i32 + 3;
         let ay = ground_surface_y(host, level, ax, base[1].floor() as i32, az);
         let anchor = [ax, ay, az];
+        self.anchor = Some(anchor);
         if self.block.is_some() {
             for i in 0..i32::from(self.explicit_line) {
                 self.targets
-                    .push(([anchor[0] + i, anchor[1], anchor[2]], ""));
+                    .push(([anchor[0] + i, anchor[1], anchor[2]], BuildRole::Wall, ""));
             }
         } else {
-            self.targets = blueprint(anchor, &self.label);
+            self.targets = blueprint_roles(anchor, &self.label);
+        }
+    }
+
+    fn record_completion(&self, owner: PlayerRef) {
+        if self.block.is_none()
+            && self.done > 0
+            && matches!(
+                self.label.as_str(),
+                "house" | "hut" | "shelter" | "tower" | "farm"
+            )
+            && let Some(anchor) = self.anchor
+        {
+            let _ = crate::server::save_named_place(owner.uuid(), &self.label, anchor);
         }
     }
 
@@ -1349,7 +1580,8 @@ impl Placing {
             return Step::Done(format!("Unknown build structure '{}'.", self.label));
         }
         self.age += 1;
-        if self.age > 900 || self.stall > 60 {
+        if self.age > 1500 || self.stall > 60 {
+            self.record_completion(owner);
             return Step::Done(format!("Placed {} block(s) for {}.", self.done, self.label));
         }
         let Some((feet, eye)) = bot
@@ -1360,7 +1592,7 @@ impl Placing {
             return Step::Done("PlayerTwo unavailable.".into());
         };
         let before_len = self.targets.len();
-        self.targets.retain(|&(pos, _)| {
+        self.targets.retain(|&(pos, _, _)| {
             level
                 .block_state(host, pos)
                 .is_none_or(|state| replaceable_block(&state.block().id(host)))
@@ -1374,39 +1606,64 @@ impl Placing {
             self.stall += 1;
         }
         if self.targets.is_empty() {
+            self.record_completion(owner);
             return Step::Done(format!(
                 "Finished {} ({} blocks placed).",
                 self.label, self.done
             ));
         }
-        let mut chosen = None;
-        for (idx, &(pos, default_mat)) in self.targets.iter().enumerate() {
-            if let Some(support) = find_support(host, level, pos) {
-                chosen = Some((idx, pos, default_mat, support));
-                break;
+        let (chosen_idx, pos, support, face, slot) = loop {
+            let mut chosen = None;
+            for (idx, &(pos, role, default_mat)) in self.targets.iter().enumerate() {
+                if let Some((support, face)) = find_support(host, level, pos) {
+                    chosen = Some((idx, pos, role, default_mat, support, face));
+                    break;
+                }
             }
-        }
-        let Some((chosen_idx, pos, default_mat, (support, face))) = chosen else {
-            return Step::Done(format!(
-                "Placed {} block(s) for {} (remaining targets need support).",
-                self.done, self.label
-            ));
-        };
-        let desired = self
-            .block
-            .as_deref()
-            .or(self.custom_material.as_deref())
-            .unwrap_or(default_mat);
-        let Some(slot) = (if self.block.is_some() {
-            ensure_creative_hotbar(host, owner, bot, desired)
-        } else {
-            pick_building_block(host, owner, bot, desired)
-        }) else {
-            return Step::Done(format!(
-                "Placed {} block(s); out of {}.",
-                self.done,
-                clean_name(desired)
-            ));
+            let Some((chosen_idx, pos, role, default_mat, support, face)) = chosen else {
+                self.record_completion(owner);
+                return Step::Done(format!(
+                    "Placed {} block(s) for {} (remaining targets need support).",
+                    self.done, self.label
+                ));
+            };
+            let picked = if let Some(explicit) = self.block.as_deref() {
+                ensure_creative_hotbar(host, owner, bot, explicit).map(|s| (s, explicit))
+            } else {
+                let desired =
+                    resolve_build_material(role, default_mat, self.custom_material.as_deref());
+                let slot = if role.is_optional_detail() {
+                    pick_optional_detail_block(host, owner, bot, role, desired)
+                } else {
+                    pick_building_block(host, owner, bot, desired)
+                };
+                slot.map(|s| (s, desired))
+            };
+            match picked {
+                Some((slot, _)) => break (chosen_idx, pos, support, face, slot),
+                None if role.is_optional_detail() && self.block.is_none() => {
+                    // Survival builds continue gracefully when glass/door/torch aren't carried.
+                    self.targets.remove(chosen_idx);
+                    if self.targets.is_empty() {
+                        self.record_completion(owner);
+                        return Step::Done(format!(
+                            "Finished {} ({} blocks placed).",
+                            self.label, self.done
+                        ));
+                    }
+                }
+                None => {
+                    self.record_completion(owner);
+                    let desired = self.block.as_deref().unwrap_or_else(|| {
+                        resolve_build_material(role, default_mat, self.custom_material.as_deref())
+                    });
+                    return Step::Done(format!(
+                        "Placed {} block(s); out of {}.",
+                        self.done,
+                        clean_name(desired)
+                    ));
+                }
+            }
         };
         let bot_block = feet.map(|v| v.floor() as i32);
         if pos == bot_block || pos == [bot_block[0], bot_block[1] + 1, bot_block[2]] {
@@ -2598,39 +2855,45 @@ fn tick_move_away(
         return Step::Done(format!("Moved {} blocks away.", distance));
     }
     let _ = level;
-    Step::Control(format!("walk_to {} {} {}", goal[0], goal[1], goal[2]))
+    Step::Control(format!(
+        "true {} {} {}",
+        goal[0] as f64 + 0.5,
+        goal[1] as f64,
+        goal[2] as f64 + 0.5
+    ))
 }
 
-fn run_discard(host: &dyn ServerHost, bot: PlayerRef, item: &str, count: u16) -> String {
-    let want = item.trim();
-    let mut dropped = 0u16;
-    for slot in 0..36 {
-        if dropped >= count {
-            break;
-        }
-        let Some(stack) = bot.inventory_slot(host, slot) else {
-            continue;
-        };
-        if stack.count == 0 {
-            continue;
-        }
-        let id = stack.id.as_str();
-        if id == want || id.ends_with(&format!(":{want}")) || clean_name(id) == want {
-            let take = (count - dropped).min(stack.count as u16);
-            if bot.drop_slot(host, slot, take as i32) {
-                dropped += take;
+fn run_discard(host: &mut dyn ServerHost, bot: PlayerRef, item: &str, count: u16) -> String {
+    let want = item_id(item.trim());
+    let Some(inv) = bot.entity().capability(host, &ENTITY_ITEMS, ()) else {
+        return "Inventory unavailable.".into();
+    };
+    let limit = u32::from(count.max(1));
+    let removed = host.transaction(|host, tx| {
+        let mut dropped = 0u32;
+        for slot in 0..36 {
+            if dropped >= limit {
+                break;
+            }
+            let Some(res) = inv.resource(host, slot) else {
+                continue;
+            };
+            let id = res.item().id(host);
+            if id == want || clean_name(&id) == item.trim() {
+                let amt = inv.amount(host, slot).min(limit - dropped);
+                dropped += inv.extract(host, tx, slot, &res, amt);
             }
         }
-    }
-    if dropped == 0 {
-        format!("I don't have any {} to discard.", clean_name(want))
-    } else {
-        format!("Discarded {} {}.", dropped, clean_name(want))
+        Ok::<u32, ()>(dropped)
+    });
+    match removed {
+        Ok(0) | Err(_) => format!("I don't have any {} to discard.", clean_name(&want)),
+        Ok(n) => format!("Discarded {} {}.", n, clean_name(&want)),
     }
 }
 
 fn tick_dig_down(
-    host: &dyn ServerHost,
+    host: &mut dyn ServerHost,
     level: LevelRef,
     bot: PlayerRef,
     depth: u16,
@@ -2652,18 +2915,26 @@ fn tick_dig_down(
     let bx = pos[0].floor() as i32;
     let bz = pos[2].floor() as i32;
     let below = [bx, y - 1, bz];
-    if let Some(block) = level.block_id(host, below)
-        && block != "minecraft:air"
-        && block != "minecraft:bedrock"
-        && block != "minecraft:lava"
-    {
-        let _ = level.destroy_block(host, below, true);
+    if let Some(st) = level.block_state(host, below) {
+        let block = st.block().id(host);
+        if block != "minecraft:air"
+            && block != "minecraft:cave_air"
+            && block != "minecraft:bedrock"
+            && block != "minecraft:lava"
+        {
+            let _ = level.destroy_block(host, below, true, None, true);
+        }
     }
-    Step::Control(format!("walk_to {} {} {}", bx, y - 1, bz))
+    Step::Control(format!(
+        "true {} {} {}",
+        bx as f64 + 0.5,
+        (y - 1) as f64,
+        bz as f64 + 0.5
+    ))
 }
 
 fn tick_go_to_surface(
-    host: &dyn ServerHost,
+    host: &mut dyn ServerHost,
     level: LevelRef,
     bot: PlayerRef,
     age: &mut u16,
@@ -2678,47 +2949,243 @@ fn tick_go_to_surface(
     let bx = pos[0].floor() as i32;
     let by = pos[1].floor() as i32;
     let bz = pos[2].floor() as i32;
-    if level.can_see_sky(host, [bx, by + 1, bz]) {
+    if level.can_see_sky(host, [bx, by + 1, bz]).unwrap_or(false) {
         return Step::Done("Reached the surface.".into());
     }
     for dy in 1..=2 {
         let above = [bx, by + dy, bz];
-        if let Some(block) = level.block_id(host, above)
-            && block != "minecraft:air"
-            && block != "minecraft:bedrock"
-        {
-            let _ = level.destroy_block(host, above, true);
+        if let Some(st) = level.block_state(host, above) {
+            let block = st.block().id(host);
+            if block != "minecraft:air"
+                && block != "minecraft:cave_air"
+                && block != "minecraft:bedrock"
+            {
+                let _ = level.destroy_block(host, above, true, None, true);
+            }
         }
     }
-    Step::Control(format!("walk_to {} {} {}", bx, by + 1, bz))
+    Step::Control(format!(
+        "true {} {} {}",
+        bx as f64 + 0.5,
+        (by + 1) as f64,
+        bz as f64 + 0.5
+    ))
 }
 
-fn run_view_chest(host: &dyn ServerHost, level: LevelRef, bot: PlayerRef) -> String {
-    let Some(pos) = bot.entity().position(host) else {
+fn run_view_chest(host: &mut dyn ServerHost, level: LevelRef, bot: PlayerRef) -> String {
+    let Some(feet) = bot.entity().position(host) else {
         return "Unable to locate myself.".into();
     };
-    let bx = pos[0].floor() as i32;
-    let by = pos[1].floor() as i32;
-    let bz = pos[2].floor() as i32;
-    for dx in -6..=6 {
-        for dy in -3..=3 {
-            for dz in -6..=6 {
-                let p = [bx + dx, by + dy, bz + dz];
-                if let Some(id) = level.block_id(host, p)
-                    && (id.ends_with("chest") || id.ends_with("barrel"))
-                {
-                    return format!(
-                        "Found a {} at {} {} {}. Use chest store/take to interact with it.",
-                        clean_name(id),
-                        p[0],
-                        p[1],
-                        p[2]
-                    );
+    let Some((cpos, id)) = nearest_block(host, level, feet, 14, -2..=4, |id| {
+        matches!(
+            id,
+            "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel"
+        )
+    }) else {
+        return "No chest or barrel found nearby.".into();
+    };
+    let Some(chest) = level.capability(host, &ITEMS, cpos, None) else {
+        return format!(
+            "Found a {} at {} {} {}, but could not read its contents.",
+            clean_name(&id),
+            cpos[0],
+            cpos[1],
+            cpos[2]
+        );
+    };
+    let mut counts: BTreeMap<String, u32> = BTreeMap::new();
+    for slot in 0..chest.size(host) {
+        if let Some(r) = chest.resource(host, slot) {
+            let amt = chest.amount(host, slot);
+            if amt > 0 {
+                *counts.entry(clean_name(&r.item().id(host))).or_default() += amt;
+            }
+        }
+    }
+    if counts.is_empty() {
+        return format!(
+            "The {} at {} {} {} is empty.",
+            clean_name(&id),
+            cpos[0],
+            cpos[1],
+            cpos[2]
+        );
+    }
+    let items: Vec<String> = counts
+        .into_iter()
+        .take(16)
+        .map(|(k, v)| format!("{v} {k}"))
+        .collect();
+    format!(
+        "{} at {} {} {} has: {}.",
+        clean_name(&id),
+        cpos[0],
+        cpos[1],
+        cpos[2],
+        items.join(", ")
+    )
+}
+
+fn run_nearby_blocks(host: &dyn ServerHost, level: LevelRef, bot: PlayerRef) -> String {
+    let Some(feet) = bot.entity().position(host) else {
+        return "Unable to locate myself.".into();
+    };
+    let [cx, cy, cz] = feet.map(|v| v.floor() as i32);
+    let mut counts: BTreeMap<String, u32> = BTreeMap::new();
+    for dy in -4..=6 {
+        for dx in -10..=10 {
+            for dz in -10..=10 {
+                if let Some(st) = level.block_state(host, [cx + dx, cy + dy, cz + dz]) {
+                    let id = st.block().id(host);
+                    if !matches!(
+                        id.as_str(),
+                        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                    ) {
+                        *counts.entry(clean_name(&id)).or_default() += 1;
+                    }
                 }
             }
         }
     }
-    "No chest or barrel found nearby.".into()
+    if counts.is_empty() {
+        return "No notable blocks found nearby.".into();
+    }
+    let mut sorted: Vec<(String, u32)> = counts.into_iter().collect();
+    sorted.sort_by(|a, b| b.1.cmp(&a.1));
+    let list: Vec<String> = sorted
+        .into_iter()
+        .take(15)
+        .map(|(k, v)| format!("{k} ({v})"))
+        .collect();
+    format!("Nearby blocks: {}.", list.join(", "))
+}
+
+fn run_entities(
+    host: &dyn ServerHost,
+    level: LevelRef,
+    owner: PlayerRef,
+    bot: PlayerRef,
+) -> String {
+    let Some(feet) = bot.entity().position(host) else {
+        return "Unable to locate myself.".into();
+    };
+    let mut list = Vec::new();
+    for entity in level
+        .entities_in(host, feet.map(|v| v - 24.0), feet.map(|v| v + 24.0))
+        .unwrap_or_default()
+    {
+        if entity == bot.entity() {
+            continue;
+        }
+        let Some(pos) = entity.position(host) else {
+            continue;
+        };
+        let dist = squared_distance(feet, pos).sqrt();
+        let label = if entity == owner.entity() {
+            "owner".to_string()
+        } else {
+            entity
+                .kind(host)
+                .map(|k| clean_name(&k.id(host)))
+                .unwrap_or_else(|| "entity".into())
+        };
+        list.push((dist, format!("{label} ({dist:.1}m)")));
+    }
+    list.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if list.is_empty() {
+        return "No entities nearby.".into();
+    }
+    let top: Vec<String> = list.into_iter().take(12).map(|(_, s)| s).collect();
+    format!("Nearby entities: {}.", top.join(", "))
+}
+
+fn run_craftable(host: &dyn ServerHost, bot: PlayerRef) -> String {
+    let recipes = host.recipes_of_type("minecraft:crafting");
+    let mut craftable = Vec::new();
+    for r in recipes.iter() {
+        let Some(res) = r.results.first() else {
+            continue;
+        };
+        let id = res.item().id(host);
+        let name = clean_name(&id);
+        if !craftable.contains(&name) && find_craftable_recipe(host, bot, &recipes, &id).is_some() {
+            craftable.push(name);
+            if craftable.len() >= 18 {
+                break;
+            }
+        }
+    }
+    if craftable.is_empty() {
+        return "Nothing craftable right now with current inventory.".into();
+    }
+    format!("Craftable items: {}.", craftable.join(", "))
+}
+
+pub fn needs_torch(host: &dyn ServerHost, level: LevelRef, bot: PlayerRef) -> bool {
+    let Some(feet) = bot.entity().position(host) else {
+        return false;
+    };
+    let has_torch = bot
+        .inventory_slots(host)
+        .unwrap_or_default()
+        .into_iter()
+        .any(|(slot, s)| slot < 36 && s.item().id(host) == "minecraft:torch" && s.count() > 0);
+    if !has_torch {
+        return false;
+    }
+    let pos = feet.map(|v| v.floor() as i32);
+    if level.can_see_sky(host, pos).unwrap_or(true) {
+        return false;
+    }
+    nearest_block(host, level, feet, 7, -2..=3, |id| {
+        matches!(id, "minecraft:torch" | "minecraft:wall_torch")
+    })
+    .is_none()
+}
+
+fn tick_look_at(
+    host: &dyn ServerHost,
+    level: LevelRef,
+    owner: PlayerRef,
+    bot: PlayerRef,
+    target: &str,
+) -> Step {
+    let Some(feet) = bot.entity().position(host) else {
+        return Step::Done("Unable to locate myself.".into());
+    };
+    let lower = target.to_ascii_lowercase();
+    let aim = if lower == "owner" || lower == "player" || lower == "me" {
+        owner
+            .entity()
+            .position(host)
+            .map(|p| [p[0], p[1] + 1.5, p[2]])
+    } else {
+        let parts: Vec<f64> = target
+            .split_whitespace()
+            .filter_map(|s| s.parse::<f64>().ok())
+            .collect();
+        if parts.len() == 3 {
+            Some([parts[0], parts[1], parts[2]])
+        } else {
+            level
+                .entities_in(host, feet.map(|v| v - 24.0), feet.map(|v| v + 24.0))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| *e != bot.entity())
+                .filter_map(|e| {
+                    let kind = e.kind(host)?.id(host);
+                    let pos = e.position(host)?;
+                    (kind.contains(&lower) || clean_name(&kind).contains(&lower))
+                        .then_some((squared_distance(feet, pos), [pos[0], pos[1] + 1.0, pos[2]]))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, p)| p)
+        }
+    };
+    let Some([x, y, z]) = aim else {
+        return Step::Done(format!("Could not find {target} to look at."));
+    };
+    Step::Control(format!("look {x:.2} {y:.2} {z:.2}"))
 }
 
 #[cfg(test)]
@@ -2769,6 +3236,30 @@ mod tests {
 
     #[test]
     fn mindcraft_jobs_and_blueprints_are_bounded() {
+        let house = blueprint([0, 64, 0], "house");
+        assert!(!house.is_empty());
+        assert!(house.iter().any(|(_, b)| *b == "minecraft:cobblestone"));
+        assert!(house.iter().any(|(_, b)| *b == "minecraft:glass"));
+        assert!(house.iter().any(|(_, b)| *b == "minecraft:oak_door"));
+        assert!(house.iter().any(|(_, b)| *b == "minecraft:spruce_planks"));
+        assert!(house.iter().any(|(_, b)| *b == "minecraft:torch"));
+        assert!(!house.iter().any(|(p, _)| *p == [0, 65, -2]));
+        assert_eq!(
+            resolve_build_material(
+                BuildRole::Door,
+                "minecraft:oak_door",
+                Some("minecraft:spruce_planks")
+            ),
+            "minecraft:spruce_door"
+        );
+        assert_eq!(
+            resolve_build_material(
+                BuildRole::Window,
+                "minecraft:glass",
+                Some("minecraft:spruce_planks")
+            ),
+            "minecraft:glass"
+        );
         assert!(!blueprint([0, 64, 0], "shelter").is_empty());
         assert!(!blueprint([0, 64, 0], "house").is_empty());
         assert!(!blueprint([0, 64, 0], "tower").is_empty());
