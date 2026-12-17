@@ -231,7 +231,10 @@ pub fn run(
                     walking = false;
                     pending_actions.clear();
                 }
+                let idle_aim = dig.is_none() && pending_actions.is_empty();
                 if let Some(m) = f.tick_controlled(p, walking) {
+                    client.send(&Out::MovePlayerPosRot(m).encode())?;
+                } else if idle_aim && let Some(m) = f.relax_head(p) {
                     client.send(&Out::MovePlayerPosRot(m).encode())?;
                 }
                 for act in pending_actions.drain(..) {

@@ -52,6 +52,38 @@ impl Follow {
         self.tick_controlled(p, true)
     }
 
+    pub fn relax_head(&mut self, p: &mut AcceptTeleportation) -> Option<MovePlayerPosRot> {
+        let mut changed = false;
+        if p.pitch.abs() > 0.5 {
+            p.pitch = if p.pitch.abs() <= 15.0 {
+                0.0
+            } else {
+                p.pitch + (-p.pitch).clamp(-15.0, 15.0)
+            };
+            changed = true;
+        }
+        if let Some((_, target)) = self.tracked {
+            let dx = target[0] - p.x;
+            let dz = target[2] - p.z;
+            if dx.hypot(dz) > 0.25 {
+                let angle = (-dx).atan2(dz).to_degrees() as f32;
+                let turn = (angle - p.yaw + 180.).rem_euclid(360.) - 180.;
+                if turn.abs() > 2.0 {
+                    p.yaw += turn.clamp(-20.0, 20.0);
+                    changed = true;
+                }
+            }
+        }
+        changed.then_some(MovePlayerPosRot {
+            x: p.x,
+            y: p.y,
+            z: p.z,
+            yaw: p.yaw,
+            pitch: p.pitch,
+            flags: u8::from(self.velocity == 0.),
+        })
+    }
+
     pub fn tick_controlled(
         &mut self,
         p: &mut AcceptTeleportation,
@@ -120,6 +152,13 @@ impl Follow {
             let angle = (-dx).atan2(dz).to_degrees() as f32;
             let turn = (angle - p.yaw + 180.).rem_euclid(360.) - 180.;
             p.yaw += turn.clamp(-30., 30.);
+        }
+        if p.pitch.abs() > 0.5 {
+            p.pitch = if p.pitch.abs() <= 15.0 {
+                0.0
+            } else {
+                p.pitch + (-p.pitch).clamp(-15.0, 15.0)
+            };
         }
         let mut pos = [p.x, p.y, p.z];
         let in_water =
