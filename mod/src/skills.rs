@@ -1,4 +1,5 @@
 //! Owner requests run during a level tick, outside command actor swaps.
+mod tools;
 use crate::server::{hostile, near, squared_distance};
 use mod_api::*;
 use std::collections::BTreeMap;
@@ -20,6 +21,7 @@ pub enum ChestMode {
 }
 
 pub enum Job {
+    Tool(tools::ToolJob),
     Menu,
     Drops {
         start: Option<u32>,
@@ -410,6 +412,7 @@ impl Job {
 
     pub fn label(&self) -> String {
         match self {
+            Self::Tool(t) => t.label(),
             Self::Menu => "showing inventory".into(),
             Self::Drops { .. } => "collecting drops".into(),
             Self::List => "listing inventory".into(),
@@ -563,6 +566,7 @@ impl Job {
             return Step::Done("Task stopped. You are too far away.".into());
         }
         let result = match self {
+            Self::Tool(t) => return t.tick(host, owner, bot, level),
             Self::Drops { start, remaining } => {
                 let Some(feet) = bot.entity().position(host) else {
                     return Step::Done("Missing position.".into());

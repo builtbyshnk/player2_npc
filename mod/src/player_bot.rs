@@ -212,7 +212,6 @@ struct Bot {
     listed: bool,
     closing: bool,
     modes: BotModes,
-    goal: Option<String>,
 }
 pub fn enabled(name: &str) -> bool {
     SLOTS.iter().any(|s| s.owner.eq_ignore_ascii_case(name))
@@ -325,7 +324,6 @@ pub fn summon(host: &mut dyn ServerHost, player: PlayerRef) -> Result<&'static s
         listed: true,
         closing: false,
         modes: BotModes::default(),
-        goal: None,
     });
     Ok("PlayerTwo is joining.")
 }
@@ -461,29 +459,25 @@ pub fn modes_report(owner: u128) -> String {
     }
     "Summon PlayerTwo first.".into()
 }
-pub fn active_goal_and_modes(owner: u128) -> (Option<String>, Vec<String>) {
-    let Some(identity) = owned(owner) else {
-        return (None, Vec::new());
-    };
-    let slot = identity.bot.lock().unwrap();
-    let Some(bot) = slot.as_ref().filter(|b| !b.closing) else {
-        return (None, Vec::new());
-    };
-    (bot.goal.clone(), bot.modes.active_list())
+pub fn active_modes(owner: u128) -> Vec<String> {
+    owned(owner)
+        .and_then(|slot| {
+            slot.bot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|bot| bot.modes.active_list())
+        })
+        .unwrap_or_default()
 }
-
-pub fn set_goal(owner: u128, goal: Option<String>) -> String {
-    if let Some(identity) = owned(owner)
-        && let Some(bot) = identity.bot.lock().unwrap().as_mut()
-        && !bot.closing
-    {
-        bot.goal = goal.clone();
-        return match goal {
-            Some(g) => format!("Goal set: {g}"),
-            None => "Goal cleared.".into(),
-        };
-    }
-    "Summon PlayerTwo first.".into()
+pub fn foreground(owner: u128) -> bool {
+    owned(owner).is_some_and(|slot| {
+        slot.bot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|bot| bot.job.is_some() && !bot.silent_job)
+    })
 }
 pub fn dismiss(owner: u128) {
     if let Some(identity) = SLOTS.iter().find(|s| s.owner_id == owner || s.id == owner)
@@ -524,6 +518,7 @@ fn tick_slot(host: &mut dyn ServerHost, level: LevelRef, identity: &Slot) -> Opt
         let notify = !bot.closing;
         *slot = None;
         drop(slot);
+        crate::server::cancel_run(identity.owner_id);
         if notify && let Some(p) = owner {
             outcome(
                 host,
@@ -612,6 +607,9 @@ fn tick_slot(host: &mut dyn ServerHost, level: LevelRef, identity: &Slot) -> Opt
                 bot.control(bot.walking);
                 bot.update(target);
                 drop(slot);
+                if !was_silent {
+                    crate::server::finish_step(player.uuid(), &message);
+                }
                 let suppress = was_silent
                     && (message.starts_with("Collected 0 ")
                         || message.starts_with("Moved ")
@@ -746,6 +744,7 @@ fn tick_slot(host: &mut dyn ServerHost, level: LevelRef, identity: &Slot) -> Opt
         if bot.walking
             && let Some(body) = host.player(identity.id).map(|p| p.entity())
             && let Some(at) = body.position(host)
+            && bot.modes.unstuck
             && bot.recovery.needed(at, target, Instant::now())
             && let Some(safe) = safe_catch_up_position(host, level, target)
                 .or_else(|| safe_catch_up_position(host, level, ground_target(host, level, target)))
@@ -871,4 +870,16 @@ mod slot_tests {
             assert!(slots(&config).is_err());
         }
     }
+}
+
+pub fn recipients(owner: u128, name: &str) -> Vec<u128> {
+    SLOTS
+        .iter()
+        .filter(|s| {
+            s.owner_id != owner
+                && (name == "all" || s.name.eq_ignore_ascii_case(name))
+                && active(s.owner_id)
+        })
+        .map(|s| s.owner_id)
+        .collect()
 }

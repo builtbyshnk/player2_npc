@@ -1,4 +1,5 @@
 mod bridge_server;
+mod planner;
 mod player_bot;
 mod protocol;
 mod server;

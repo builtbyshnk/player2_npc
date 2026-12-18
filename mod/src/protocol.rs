@@ -16,6 +16,75 @@ pub const DEFAULT_SKIN_SIGNATURE: &str = "ogRAtu6uhzE6U4h/YxN5NXvGI83ctCh371s44e
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Intent {
+    Locate {
+        target: String,
+    },
+    GoToTarget {
+        target: String,
+    },
+    FollowTarget {
+        target: String,
+        seconds: u16,
+    },
+    GivePlayer {
+        name: String,
+        item: String,
+        count: u16,
+    },
+    AttackPlayer {
+        name: String,
+    },
+    BlockAt {
+        x: i32,
+        y: i32,
+        z: i32,
+    },
+    ScanBlocks {
+        x: i32,
+        y: i32,
+        z: i32,
+        x2: i32,
+        y2: i32,
+        z2: i32,
+    },
+    FillBlocks {
+        block: String,
+        x: i32,
+        y: i32,
+        z: i32,
+        x2: i32,
+        y2: i32,
+        z2: i32,
+    },
+    CraftingPlan {
+        item: String,
+        count: u16,
+    },
+    ClearFurnace {},
+    UseOn {
+        item: String,
+        target: String,
+    },
+    Consume {
+        item: String,
+    },
+    SetTimer {
+        seconds: u16,
+        text: String,
+    },
+    MessageBot {
+        name: String,
+        text: String,
+    },
+    TendFarm {},
+    ShowTrades {},
+    Trade {
+        index: u16,
+        item: String,
+        count: u16,
+    },
+    Quiet {},
+    Restart {},
     Chat {
         text: String,
     },
@@ -132,6 +201,49 @@ impl Intent {
     pub fn validate(&self) -> bool {
         match self {
             Self::Chat { text } => valid_text(text, MAX_REPLY),
+            Self::Locate { target } | Self::GoToTarget { target } => valid_text(target, 64),
+            Self::FollowTarget { target, seconds } => {
+                valid_text(target, 64) && (1..=600).contains(seconds)
+            }
+            Self::GivePlayer { name, item, count } => {
+                valid_text(name, 16) && resource_id(item) && (1..=MAX_COUNT).contains(count)
+            }
+            Self::AttackPlayer { name } => valid_text(name, 16),
+            Self::BlockAt { x, y, z } => valid_pos([*x, *y, *z]),
+            Self::ScanBlocks {
+                x,
+                y,
+                z,
+                x2,
+                y2,
+                z2,
+            } => valid_box([*x, *y, *z], [*x2, *y2, *z2], 2048),
+            Self::FillBlocks {
+                block,
+                x,
+                y,
+                z,
+                x2,
+                y2,
+                z2,
+            } => resource_id(block) && valid_box([*x, *y, *z], [*x2, *y2, *z2], 256),
+            Self::CraftingPlan { item, count } => resource_id(item) && (1..=64).contains(count),
+            Self::ClearFurnace {}
+            | Self::TendFarm {}
+            | Self::ShowTrades {}
+            | Self::Quiet {}
+            | Self::Restart {} => true,
+            Self::UseOn { item, target } => {
+                (item.is_empty() || resource_id(item)) && valid_text(target, 64)
+            }
+            Self::Consume { item } => resource_id(item),
+            Self::SetTimer { seconds, text } => {
+                (1..=3600).contains(seconds) && valid_text(text, 160)
+            }
+            Self::MessageBot { name, text } => valid_text(name, 32) && valid_text(text, 160),
+            Self::Trade { index, item, count } => {
+                *index < 128 && resource_id(item) && (1..=64).contains(count)
+            }
             Self::Attack { mob } | Self::Hunt { mob } => mob.is_empty() || resource_id(mob),
             Self::Transfer { item, count } | Self::Deposit { item, count } => {
                 resource_id(item) && (1..=MAX_COUNT).contains(count)
@@ -242,6 +354,21 @@ pub fn valid_skin(value: Option<&str>, signature: Option<&str>) -> bool {
         }
         (None, Some(_)) => false,
     }
+}
+
+fn valid_pos([x, y, z]: [i32; 3]) -> bool {
+    (-30_000_000..=30_000_000).contains(&x)
+        && (-64..=320).contains(&y)
+        && (-30_000_000..=30_000_000).contains(&z)
+}
+fn valid_box(a: [i32; 3], b: [i32; 3], max: u64) -> bool {
+    valid_pos(a)
+        && valid_pos(b)
+        && a.into_iter()
+            .zip(b)
+            .map(|(i, j)| u64::from(i.abs_diff(j)) + 1)
+            .product::<u64>()
+            <= max
 }
 
 fn resource_id(value: &str) -> bool {

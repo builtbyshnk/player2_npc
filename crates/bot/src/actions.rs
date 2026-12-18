@@ -8,6 +8,9 @@ use horizon_protocol::packets::{
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ActionCmd {
+    Interact(i32, i16),
+    Trade(i32),
+    Take(i32),
     Place {
         slot: i16,
         pos: [i32; 3],
@@ -38,6 +41,16 @@ impl ActionCmd {
         let mut words = line.split_whitespace();
         let kind = words.next()?;
         match kind {
+            "interact" => {
+                let id = words.next()?.parse().ok()?;
+                let slot = words.next()?.parse().ok()?;
+                (-1..9).contains(&slot).then_some(Self::Interact(id, slot))
+            }
+            "trade" => {
+                let i = words.next()?.parse().ok()?;
+                (0..128).contains(&i).then_some(Self::Trade(i))
+            }
+            "take_trade" => Some(Self::Take(words.next()?.parse().ok()?)),
             "place" => {
                 let slot: i16 = words.next()?.parse().ok()?;
                 let x: i32 = words.next()?.parse().ok()?;
@@ -126,6 +139,33 @@ impl Performer {
     pub fn execute(&mut self, p: &mut AcceptTeleportation, cmd: ActionCmd) -> Vec<Serverbound> {
         let mut out = Vec::new();
         match cmd {
+            ActionCmd::Interact(id, slot) => {
+                if slot >= 0 {
+                    out.push(Serverbound::SetCarriedItem(SetCarriedItem { slot }));
+                }
+                out.push(Serverbound::Interact(
+                    horizon_protocol::packets::play::Interact {
+                        id,
+                        hand: 0,
+                        location: [0., 1., 0.],
+                        secondary: false,
+                    },
+                ));
+            }
+            ActionCmd::Trade(item) => out.push(Serverbound::SelectTrade(
+                horizon_protocol::packets::play::SelectTrade { item },
+            )),
+            ActionCmd::Take(container) => out.push(Serverbound::ContainerClick(
+                horizon_protocol::packets::play::ContainerClick {
+                    container,
+                    state: 0,
+                    slot: 2,
+                    button: 0,
+                    input: 0,
+                    changed: vec![],
+                    carried: None,
+                },
+            )),
             ActionCmd::SelectSlot { slot } => {
                 out.push(Serverbound::SetCarriedItem(SetCarriedItem { slot }));
             }

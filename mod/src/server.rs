@@ -111,6 +111,8 @@ struct OwnerMemory {
 
 #[derive(Default)]
 struct Session {
+    run: Option<crate::planner::Run>,
+    timers: Vec<(Instant, String)>,
     ready: bool,
     body: Option<Body>,
     pending: Option<Pending>,
@@ -198,6 +200,8 @@ pub fn receive_uuid(uuid: u128, input: ClientMessage) {
         ClientMessage::Ready { ready } => {
             let mut removed = None;
             if !ready {
+                session.run = None;
+                session.timers.clear();
                 session.pending = None;
                 session.input = None;
                 session.travel = None;
@@ -343,6 +347,10 @@ pub fn command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>) ->
             Ok("Companion put away.")
         }
         "stop" if player_bot::active(player.uuid()) => {
+            if let Some(s) = STATE.lock().unwrap().players.get_mut(&player.uuid()) {
+                s.timers.clear();
+            }
+            cancel_run(player.uuid());
             outcome(host, player, player_bot::order(player.uuid(), false));
             return Flow::Cancel;
         }
@@ -359,6 +367,7 @@ pub fn command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>) ->
             return Flow::Cancel;
         }
         "inventory" if player_bot::active(player.uuid()) => {
+            cancel_run(player.uuid());
             outcome(
                 host,
                 player,
@@ -508,6 +517,8 @@ pub fn dismiss(owner: u128) {
     player_bot::dismiss(owner);
     let mut state = STATE.lock().unwrap();
     if let Some(session) = state.players.get_mut(&owner) {
+        session.run = None;
+        session.timers.clear();
         session.pending = None;
         session.input = None;
         session.travel = None;
@@ -531,6 +542,8 @@ pub fn change_dimension(owner: u128) {
     player_bot::dismiss(owner);
     let mut state = STATE.lock().unwrap();
     if let Some(session) = state.players.get_mut(&owner) {
+        session.run = None;
+        session.timers.clear();
         session.pending = None;
         session.input = None;
         if let Some(body) = session.body.take() {
@@ -1107,7 +1120,15 @@ fn build_game_context(
     }
 
     let (active_goal, active_modes) = if bot_player.is_some() {
-        player_bot::active_goal_and_modes(owner)
+        (
+            STATE
+                .lock()
+                .unwrap()
+                .players
+                .get(&owner)
+                .and_then(|s| s.run.as_ref().map(|r| r.goal.clone())),
+            player_bot::active_modes(owner),
+        )
     } else {
         (None, Vec::new())
     };
@@ -1163,6 +1184,80 @@ fn bot_game_context(host: &mut dyn ServerHost, player: PlayerRef, level: LevelRe
     build_game_context(host, player, level, entity, bot, Some(mode))
 }
 
+pub(crate) fn cancel_run(owner: u128) {
+    if let Some(s) = STATE.lock().unwrap().players.get_mut(&owner) {
+        s.run = None;
+        s.pending = None;
+        s.input = None;
+    }
+}
+
+pub(crate) fn finish_step(owner: u128, result: &str) {
+    if let Some(run) = STATE
+        .lock()
+        .unwrap()
+        .players
+        .get_mut(&owner)
+        .and_then(|s| s.run.as_mut())
+    {
+        run.complete(result);
+    }
+}
+
+fn start_run(owner: u128, goal: String) -> String {
+    let mut state = STATE.lock().unwrap();
+    let s = state.players.entry(owner).or_default();
+    if !s.ready {
+        return "Connect Player 2 to an AI provider to run a goal.".into();
+    }
+    s.run = Some(crate::planner::Run::new(goal.clone(), Instant::now()));
+    drop(state);
+    player_bot::order(owner, false);
+    format!("Working on: {goal}")
+}
+
+fn advance(host: &mut dyn ServerHost, player: PlayerRef) {
+    let owner = player.uuid();
+    let now = Instant::now();
+    let prompt = {
+        let mut state = STATE.lock().unwrap();
+        let Some(s) = state.players.get_mut(&owner) else {
+            return;
+        };
+        if !s.ready || s.input.is_some() {
+            return;
+        }
+        if s.run.is_none()
+            && s.pending.is_none()
+            && !player_bot::foreground(owner)
+            && let Some(i) = s.timers.iter().position(|(due, _)| *due <= now)
+        {
+            let (_, goal) = s.timers.remove(i);
+            s.run = Some(crate::planner::Run::new(goal, now));
+        }
+        let Some(run) = &s.run else { return };
+        if let Some(reason) = run.stop_reason(now) {
+            drop(state);
+            cancel_run(owner);
+            player_bot::order(owner, false);
+            outcome(host, player, reason.into());
+            return;
+        }
+        if run.waiting()
+            || s.pending.is_some()
+            || s.last_prompt
+                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(800))
+        {
+            return;
+        }
+        run.prompt()
+    };
+    if let Err(err) = ask_provider(host, player, prompt, true) {
+        cancel_run(owner);
+        outcome(host, player, err.into());
+    }
+}
+
 fn begin(host: &mut dyn ServerHost, player: PlayerRef, text: String) -> Result<(), &'static str> {
     if !valid_text(&text, MAX_PROMPT) {
         return Err("Enter a short, single-line message.");
@@ -1175,6 +1270,45 @@ fn begin(host: &mut dyn ServerHost, player: PlayerRef, text: String) -> Result<(
     let owner = player.uuid();
     let trimmed = text.trim();
     let lower = trimmed.to_ascii_lowercase();
+    let network = player_bot::active(owner);
+    if network {
+        let running = STATE
+            .lock()
+            .unwrap()
+            .players
+            .get(&owner)
+            .is_some_and(|s| s.run.is_some());
+        if running
+            || matches!(
+                lower.as_str(),
+                "stay" | "stop" | "wait" | "stay here" | "end goal" | "clear goal"
+            )
+        {
+            cancel_run(owner);
+            player_bot::order(owner, false);
+        }
+        if matches!(lower.as_str(), "stop" | "clear timers") {
+            if let Some(s) = STATE.lock().unwrap().players.get_mut(&owner) {
+                s.timers.clear();
+            }
+            if lower == "clear timers" {
+                outcome(host, player, "Timers cleared.".into());
+                return Ok(());
+            }
+        }
+        if let Some(goal) = lower
+            .strip_prefix("goal ")
+            .or_else(|| lower.strip_prefix("set goal to "))
+        {
+            let goal = trimmed[trimmed.len() - goal.len()..].to_owned();
+            outcome(host, player, start_run(owner, goal));
+            return Ok(());
+        }
+        if crate::planner::compound(&lower) && !lower.starts_with("remember ") {
+            outcome(host, player, start_run(owner, text));
+            return Ok(());
+        }
+    }
     if let Some(note) = trimmed.strip_prefix("remember ") {
         let reply = handle_memory_intent(host, player, owner, "remember", note);
         outcome(host, player, reply);
@@ -1185,7 +1319,6 @@ fn begin(host: &mut dyn ServerHost, player: PlayerRef, text: String) -> Result<(
         outcome(host, player, reply);
         return Ok(());
     }
-    let network = player_bot::active(owner);
     if network {
         if let Some(place) = trimmed
             .strip_prefix("go to place ")
@@ -1200,15 +1333,7 @@ fn begin(host: &mut dyn ServerHost, player: PlayerRef, text: String) -> Result<(
             return Ok(());
         }
         if lower == "end goal" || lower == "clear goal" {
-            outcome(host, player, player_bot::set_goal(owner, None));
-            return Ok(());
-        }
-        if let Some(goal) = trimmed.strip_prefix("goal ") {
-            outcome(
-                host,
-                player,
-                player_bot::set_goal(owner, Some(goal.to_string())),
-            );
+            outcome(host, player, "Goal cleared.".into());
             return Ok(());
         }
         if let Some(job) = crate::skills::Job::parse(&text) {
@@ -1227,6 +1352,15 @@ fn begin(host: &mut dyn ServerHost, player: PlayerRef, text: String) -> Result<(
             _ => {}
         }
     }
+    ask_provider(host, player, text, network)
+}
+
+fn ask_provider(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    text: String,
+    network: bool,
+) -> Result<(), &'static str> {
     let current = body(player.uuid());
     if current.is_none() && !network {
         return Err("Summon your companion first.");
@@ -1552,6 +1686,8 @@ fn follow_owner(host: &mut dyn ServerHost, player: PlayerRef, mob: MobRef, body:
 fn stop_order(host: &mut dyn ServerHost, player: PlayerRef) {
     let owner = player.uuid();
     if let Some(session) = STATE.lock().unwrap().players.get_mut(&owner) {
+        session.run = None;
+        session.timers.clear();
         session.pending = None;
         session.input = None;
     }
@@ -1787,6 +1923,25 @@ fn apply(
         Intent::Remember { note } => handle_memory_intent(host, player, owner, "remember", &note),
         Intent::SavePlace { name } => handle_memory_intent(host, player, owner, "save_place", &name),
         Intent::GoToPlace { name } => handle_memory_intent(host, player, owner, "go_to_place", &name),
+        Intent::Locate{..} |
+        Intent::GoToTarget{..} |
+        Intent::FollowTarget{..} |
+        Intent::GivePlayer{..} |
+        Intent::AttackPlayer{..} |
+        Intent::BlockAt{..} |
+        Intent::ScanBlocks{..} |
+        Intent::FillBlocks{..} |
+        Intent::CraftingPlan{..} |
+        Intent::ClearFurnace{..} |
+        Intent::UseOn{..} |
+        Intent::Consume{..} |
+        Intent::SetTimer{..} |
+        Intent::MessageBot{..} |
+        Intent::TendFarm{..} |
+        Intent::ShowTrades{..} |
+        Intent::Trade{..} |
+        Intent::Quiet{..} |
+        Intent::Restart{..} |
         Intent::CollectDrops {}
         | Intent::Hunt { .. }
         | Intent::Deposit { .. }
@@ -1995,8 +2150,37 @@ pub(crate) fn network_input(host: &mut dyn ServerHost, player: PlayerRef) {
             if done { session.pending.take() } else { None },
         )
     };
+    if let Some(input) = input {
+        if let Err(error) = begin(host, player, input) {
+            tell(host, player, error);
+        }
+        return;
+    }
     if let Some(p) = reply {
-        let text = match p.answer.filter(|_| Instant::now() < p.expires) {
+        let answer = p.answer.filter(|_| Instant::now() < p.expires);
+        let mut nested = false;
+        if let Some(s) = STATE.lock().unwrap().players.get_mut(&owner)
+            && let Some(run) = s.run.as_mut()
+        {
+            match &answer {
+                Some(Ok(Intent::Goal { .. })) => {
+                    nested = true;
+                    s.run = None;
+                }
+                Some(Ok(
+                    Intent::Chat { .. }
+                    | Intent::EndGoal {}
+                    | Intent::Stay {}
+                    | Intent::Stop {}
+                    | Intent::Follow {}
+                    | Intent::Defend {},
+                ))
+                | None
+                | Some(Err(_)) => s.run = None,
+                Some(Ok(intent)) => run.start(intent.clone()),
+            }
+        }
+        let text = match answer {
             Some(Ok(Intent::Follow {})) => player_bot::order(owner, true),
             Some(Ok(Intent::Stay {} | Intent::Stop {})) => player_bot::order(owner, false),
             Some(Ok(Intent::Chat { text })) => text,
@@ -2099,8 +2283,11 @@ pub(crate) fn network_input(host: &mut dyn ServerHost, player: PlayerRef) {
                 player_bot::request(owner, crate::skills::Job::view_chest())
             }
             Some(Ok(Intent::SetMode { mode, on })) => player_bot::set_mode(owner, &mode, on),
-            Some(Ok(Intent::Goal { goal })) => player_bot::set_goal(owner, Some(goal)),
-            Some(Ok(Intent::EndGoal {})) => player_bot::set_goal(owner, None),
+            Some(Ok(Intent::Goal { .. })) if nested => {
+                "Stopped because the planner requested another goal.".into()
+            }
+            Some(Ok(Intent::Goal { goal })) => start_run(owner, goal),
+            Some(Ok(Intent::EndGoal {})) => "Goal ended.".into(),
             Some(Ok(Intent::Remember { note })) => {
                 handle_memory_intent(host, player, owner, "remember", &note)
             }
@@ -2129,15 +2316,35 @@ pub(crate) fn network_input(host: &mut dyn ServerHost, player: PlayerRef) {
             Some(Ok(Intent::Craftable {})) => {
                 player_bot::request(owner, crate::skills::Job::craftable())
             }
+            Some(Ok(Intent::SetTimer { seconds, text })) => {
+                let mut state = STATE.lock().unwrap();
+                let s = state.players.entry(owner).or_default();
+                if s.timers.len() >= 3 {
+                    "Three timers are already scheduled.".into()
+                } else {
+                    s.timers
+                        .push((Instant::now() + Duration::from_secs(seconds.into()), text));
+                    format!("Scheduled a check in {seconds} seconds.")
+                }
+            }
+            Some(Ok(Intent::MessageBot { name, text })) => message_bot(host, owner, &name, &text),
+            Some(Ok(Intent::Quiet {})) => {
+                cancel_run(owner);
+                "Autonomous prompts stopped. Current action continues.".into()
+            }
+            Some(Ok(Intent::Restart {})) => {
+                dismiss(owner);
+                "Dismissed. Summon again to reconnect.".into()
+            }
+            Some(Ok(intent)) => player_bot::request(owner, crate::skills::Job::tool(intent)),
             _ => "No reply from the provider.".into(),
         };
+        if !player_bot::foreground(owner) {
+            finish_step(owner, &text);
+        }
         outcome(host, player, text);
     }
-    if let Some(input) = input
-        && let Err(error) = begin(host, player, input)
-    {
-        tell(host, player, error);
-    }
+    advance(host, player);
 }
 
 pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
@@ -2229,6 +2436,8 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
                 {
                     session.travel = Some(body.order);
                     session.travel_retry = None;
+                    session.run = None;
+                    session.timers.clear();
                     session.pending = None;
                     session.input = None;
                     state.removal.push((owner, body));
@@ -2361,4 +2570,19 @@ pub fn tick(host: &mut dyn ServerHost, level: LevelRef) {
             }
         }
     }
+}
+
+fn message_bot(host: &mut dyn ServerHost, owner: u128, name: &str, text: &str) -> String {
+    let mut delivered = 0;
+    for id in player_bot::recipients(owner, name) {
+        if let Some(player) = host.player(id) {
+            outcome(
+                host,
+                player,
+                format!("Message from another companion: {text}"),
+            );
+            delivered += 1;
+        }
+    }
+    format!("Delivered to {delivered} companion(s).")
 }

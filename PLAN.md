@@ -1,3 +1,24 @@
+# Mindcraft feature roadmap
+
+[Baseline comparison](docs/mindcraft-comparison.md) · [Research paper, sections 3 and 6](https://arxiv.org/pdf/2504.17950)
+
+## 0.6.0 implementation
+
+- [x] Run a goal one action at a time with fresh observations, results, cancellation, a ten-minute deadline, 24 actions and repeated-result detection. Try `/companion say goal mine two oak logs then craft planks and give them to me` with the desktop provider connected.
+- [x] Add typed actions for timed following, named players, locating entities and blocks, local block properties and scans, bounded fill and clear, ingredient shortages, furnace unloading, item use, wheat tending, merchant offers and single-payment trades.
+- [x] Add three deferred checks per session and deliver messages to other owners' bot histories. Test `/companion say check the furnace in two minutes`. Stop cancels scheduled checks.
+- [ ] Verify these tools in both game modes with voice and text. Verify interrupted trades return payments, protected builds stop, and an interrupted goal never resumes after reconnect.
+
+## Remaining parity work
+
+- [ ] Exercise multi-agent cooking, crafting and building scenarios from MineCollab. Add acknowledgements, shared progress and permission-aware delegation.
+- [ ] Expand direct recipe shortages into recursive plans, automate furnace placement and allow explicit chest, furnace and bed targets.
+- [ ] Add customizable house dimensions, full layer maps for larger scans, irrigation, more crops, selective harvesting and replanting.
+- [ ] Add ranged combat, cover, aggression and door-closing modes. Wire idle gaze toggle to the client and test recovery.
+- [ ] Integrate visual observations, summarized long-term memory, quiet mode without cancelling jobs and automatic companion restart.
+- [ ] Support reusable custom behavior through validated combinations of tools. Keep arbitrary generated code and privileged server commands out of the game process.
+- [ ] Verify trading stock, multiple costs, payment ceilings, and output inventory reconciliation in a real village.
+
 # Player 2 as a connected player
 
 The first goal is to see a second named player join a disposable Horizon world, walk to its owner, and place one block from its inventory. Keep the current husk and its saved items intact until the player path passes the same ownership and recovery tests.

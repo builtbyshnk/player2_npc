@@ -5413,7 +5413,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "player2_npc"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cpal",
  "getrandom 0.3.4",
@@ -5433,7 +5433,7 @@ dependencies = [
 
 [[package]]
 name = "player2_npc_protocol"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
