@@ -26,7 +26,8 @@ SUM
 chmod +x linuxdeploy.AppImage
 
 image="Player2NPC-v${version}-linux-x86_64.AppImage"
-APPIMAGE_EXTRACT_AND_RUN=1 OUTPUT="$image" ./linuxdeploy.AppImage \
+# The bundled strip may not understand newer system libraries.
+NO_STRIP=1 APPIMAGE_EXTRACT_AND_RUN=1 OUTPUT="$image" ./linuxdeploy.AppImage \
     --appdir "$app_dir" --executable "$root/target/release/player2_npc" \
     --desktop-file "$root/packaging/player2_npc.desktop" --icon-file "$root/packaging/player2_npc.svg" \
     --output appimage
