@@ -69,3 +69,13 @@ Run `/companion summon` in-game, then click **Click to Talk** in the app (or hol
 
 - **Server Admins:** See the [Dedicated Host & Verification Guide](docs/hosting.md) and [PlayerTwo Bot Guide](docs/player-bot.md) for setup and deployment instructions.
 - **License:** [GPL-3.0-only](LICENSE)
+
+## Contributor checks
+
+Install Rust via rustup and run `git config --local core.hooksPath .githooks` once per clone. The pre-commit hook checks staged whitespace and Rust formatting. The pre-push hook runs formatting, Clippy correctness lints, and tests when pushing the current commit from a clean checkout. Use Bash on Linux or Git Bash on Windows.
+
+Run `bash scripts/check.sh` for the full local suite, or pass `fmt`, `desktop`, or `bot` for a smaller check. Run `bash scripts/test-hooks.sh` to exercise the Git hook in a temporary repository. Ubuntu build dependencies are listed in the Rust quality workflow.
+
+GitHub Actions runs desktop checks and builds installers on Windows and Ubuntu, exercises the NSIS install, reinstall, and uninstall path, runs the extracted AppImage headlessly, and builds and checks the Horizon mod against its pinned SDK. A `vX.Y.Z` tag must match the desktop and mod manifest versions before the workflow can publish the checked artifacts.
+
+To reproduce packaging locally, build the desktop with `cargo build --locked --release -p player2_npc` and create `mod/target/horizon-mod/player2_npc.hmod` with the Horizon CLI revision listed in `mod/horizon-mod.toml`. Run `bash scripts/package-linux.sh X.Y.Z` on Linux or `./scripts/package-windows.ps1 -Version X.Y.Z` with NSIS installed on Windows. CI runs the Windows smoke test on a fresh user profile.

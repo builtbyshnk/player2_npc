@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+git diff --cached --check
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+while IFS= read -r -d '' path; do
+    git show ":$path" > "$scratch/staged.rs"
+    rustfmt --edition 2024 --config skip_children=true --emit stdout \
+        < "$scratch/staged.rs" > "$scratch/formatted.rs"
+    if ! cmp -s "$scratch/staged.rs" "$scratch/formatted.rs"; then
+        printf 'Format and restage %s before committing.\n' "$path" >&2
+        exit 1
+    fi
+done < <(git diff --cached --name-only --diff-filter=ACMR -z -- '*.rs')

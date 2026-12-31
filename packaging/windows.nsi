@@ -5,7 +5,7 @@ Unicode true
 !define APP_PUBLISHER "builtbyshnk"
 !define APP_URL "https://github.com/builtbyshnk/player2_npc"
 !ifndef APP_VERSION
-  !define APP_VERSION "0.2.1"
+  !error "Pass APP_VERSION when compiling the installer"
 !endif
 
 Name "${APP_NAME}"
@@ -35,7 +35,7 @@ SetCompressor /SOLID lzma
 Section "Install"
   SetOutPath "$INSTDIR"
   File "..\target\release\player2_npc.exe"
-  File /nonfatal "..\mod\target\horizon-mod\player2_npc.hmod"
+  File "..\mod\target\horizon-mod\player2_npc.hmod"
   File "..\LICENSE"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 

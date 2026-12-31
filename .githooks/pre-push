@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+head=$(git rev-parse HEAD)
+while read -r local_ref local_oid _remote_ref _remote_oid; do
+    if [[ "$local_ref" == '(delete)' || "$(git rev-parse "$local_oid^{commit}")" != "$head" ]]; then
+        continue
+    fi
+
+    # Check the working tree only when it matches the commit being pushed.
+    if ! git diff --quiet || ! git diff --cached --quiet || [[ -n "$(git ls-files --others --exclude-standard)" ]]; then
+        printf 'Commit or stash working-tree changes before running the pre-push checks.\n' >&2
+        exit 1
+    fi
+    exec bash scripts/check.sh
+done

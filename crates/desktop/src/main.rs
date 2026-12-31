@@ -95,6 +95,13 @@ impl AssetSource for AppAssets {
 }
 
 fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--version")
+    {
+        println!("Player 2 NPC {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     let directory = data_dir();
     let settings = directory.as_ref().ok().and_then(|directory| {
         serde_json::from_slice::<Settings>(&std::fs::read(directory.join("settings.json")).ok()?)

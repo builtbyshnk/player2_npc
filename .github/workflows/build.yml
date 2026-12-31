@@ -1,24 +1,74 @@
-name: Build and test
+name: Rust quality checks
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_call:
 
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+
 jobs:
+  repository:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: git diff --check HEAD^ HEAD
+      - run: bash scripts/check.sh fmt
+      - run: bash scripts/test-hooks.sh
+      - run: |
+          bash -n scripts/check.sh
+          bash -n .githooks/pre-commit
+          bash -n .githooks/pre-push
+          shellcheck scripts/*.sh .githooks/*
+      - run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          "$(go env GOPATH)/bin/actionlint"
+
+  advisories:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2
+        with:
+          tool: cargo-deny@0.22.3
+          fallback: none
+      - run: cargo deny --locked check advisories
+      - working-directory: crates/bot
+        run: cargo deny --locked check advisories
+
   desktop:
     strategy:
       fail-fast: false
       matrix:
-        os: [blacksmith-8vcpu-windows-2025, blacksmith-8vcpu-ubuntu-2404]
+        os: [windows-2025, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libdbus-1-dev libfontconfig1-dev libvulkan-dev libwayland-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev
-      - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt
-      - run: cargo +1.100.1 fmt --all --check
-      - run: cargo +1.100.1 test --workspace --locked
+      - shell: bash
+        run: bash scripts/check.sh desktop
+
+  bot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: bash scripts/check.sh bot

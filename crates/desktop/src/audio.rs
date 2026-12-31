@@ -10,7 +10,12 @@ pub fn microphones() -> Vec<String> {
         .ok()
         .into_iter()
         .flatten()
-        .filter_map(|device| device.name().ok())
+        .filter_map(|device| {
+            device
+                .description()
+                .ok()
+                .map(|description| description.name().to_owned())
+        })
         .collect()
 }
 
@@ -26,7 +31,11 @@ impl Recording {
         let host = cpal::default_host();
         let device = match wanted {
             Some(name) => host.input_devices().ok().and_then(|mut devices| {
-                devices.find(|device| device.name().as_deref().ok() == Some(name))
+                devices.find(|device| {
+                    device
+                        .description()
+                        .is_ok_and(|description| description.name() == name)
+                })
             }),
             None => host.default_input_device(),
         }
@@ -54,7 +63,7 @@ impl Recording {
         Ok(Self {
             stream,
             samples,
-            sample_rate: config.sample_rate.0,
+            sample_rate: config.sample_rate,
             failed,
         })
     }
@@ -96,14 +105,14 @@ fn capture<T: SizedSample + Sample>(
     config: &cpal::StreamConfig,
     samples: Arc<Mutex<Vec<i16>>>,
     failed: Arc<std::sync::atomic::AtomicBool>,
-) -> Result<Stream, cpal::BuildStreamError>
+) -> Result<Stream, cpal::Error>
 where
     i16: FromSample<T>,
 {
     let channels = usize::from(config.channels);
-    let limit = config.sample_rate.0 as usize * 20;
+    let limit = config.sample_rate as usize * 20;
     device.build_input_stream(
-        config,
+        *config,
         move |input: &[T], _| {
             if let Ok(mut output) = samples.lock() {
                 let remaining = limit.saturating_sub(output.len());
@@ -200,13 +209,13 @@ fn output<T: SizedSample + FromSample<i16>>(
     rate: u32,
     samples: Vec<i16>,
     done: mpsc::SyncSender<()>,
-) -> Result<Stream, cpal::BuildStreamError> {
-    let step = f64::from(rate) / f64::from(config.sample_rate.0);
+) -> Result<Stream, cpal::Error> {
+    let step = f64::from(rate) / f64::from(config.sample_rate);
     let output_channels = usize::from(config.channels);
     let mut index = 0.0;
     let on_error = done.clone();
     device.build_output_stream(
-        config,
+        *config,
         move |output: &mut [T], _| {
             for frame in output.chunks_exact_mut(output_channels) {
                 let at = index as usize * channels;
@@ -228,9 +237,16 @@ fn output<T: SizedSample + FromSample<i16>>(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn rejects_incomplete_or_invalid_wav_headers() {
+        for header in [&b"RIFF"[..], b"RIFF\x00\x00\x00\x00AVI "] {
+            assert!(super::finish_streamed_wav(&mut header.to_vec()).is_err());
+        }
+    }
+
+    #[test]
     fn fixes_streamed_wav_lengths_after_other_chunks() {
         let mut wav =
-            b"RIFF\xff\xff\xff\xffWAVEJUNK\x02\x00\x00\x00xxdata\xff\xff\xff\xff\x01\x02\x03\x04"
+            b"RIFF\xff\xff\xff\xffWAVEJUNK\x01\x00\x00\x00x\x00data\xff\xff\xff\xff\x01\x02\x03\x04"
                 .to_vec();
         super::finish_streamed_wav(&mut wav).unwrap();
         assert_eq!(
