@@ -39,7 +39,7 @@ jobs:
         run: |
           cargo +1.99.1 horizon-mod build
           cargo +1.99.1 horizon-mod check target/horizon-mod/player2_npc.hmod
-          cargo test --locked
+          cargo +1.99.1 test --locked
           cargo deny --locked check advisories
           git diff --exit-code -- Cargo.lock
       - uses: actions/upload-artifact@v4

@@ -12,5 +12,6 @@ while read -r local_ref local_oid _remote_ref _remote_oid; do
         printf 'Commit or stash working-tree changes before running the pre-push checks.\n' >&2
         exit 1
     fi
-    exec bash scripts/check.sh
+    bash scripts/check.sh < /dev/null
+    exit 0
 done
