@@ -6,7 +6,7 @@ case "${1:-all}" in
     fmt)
         cargo fmt --all --check
         cargo fmt --manifest-path crates/bot/Cargo.toml --all --check
-        cargo fmt --manifest-path mod/Cargo.toml --all --check
+        cargo fmt --manifest-path mod/Cargo.toml --check
         ;;
     desktop)
         cargo clippy --workspace --all-targets --locked -- -D clippy::correctness
